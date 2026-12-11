@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Root-only worker. Only the request shim is present in sudoers.
+set -euo pipefail
+
+REPO="kitneybean/lumora-gameserver"
+SIGNER_WORKFLOW="kitneybean/lumora-gameserver/.github/workflows/release.yml"
+INSTALL_DIR="/opt/lumora-agent"
+SERVICE="lumora-agent"
+STATE_DIR="/var/lib/lumora-agent-updater"
+HEALTH_FILE="/var/lib/lumora-agent/agent-connected-version"
+
+fail() { echo "lumora-agent-updater: $*" >&2; exit 1; }
+[[ "$(id -u)" == 0 ]] || fail "must run as root"
+VERSION="${1:-}"
+[[ $# -eq 1 && "$VERSION" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || fail "invalid release tag"
+for tool in curl tar sha256sum gh python3 systemctl flock install; do
+  command -v "$tool" >/dev/null || fail "required tool not found: $tool"
+done
+gh attestation verify --help >/dev/null 2>&1 || fail "GitHub CLI with attestation support is required"
+
+exec 9>/run/lock/lumora-agent-updater.lock
+flock -n 9 || fail "another update is already running"
+LATEST="$(curl --fail --silent --show-error --location --max-time 20 -H 'Accept: application/vnd.github+json' \
+  "https://api.github.com/repos/$REPO/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+[[ "$LATEST" == "$VERSION" ]] || fail "only the current latest stable release can be installed"
+CURRENT="$($INSTALL_DIR/lumora-agent version 2>/dev/null || true)"
+CURRENT="${CURRENT#v}"
+CURRENT="${CURRENT:-0.0.0}"
+[[ "$CURRENT" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || fail "installed version is not recognized"
+if [[ "$(printf '%s\n%s\n' "$CURRENT" "${VERSION#v}" | sort -V | tail -n 1)" != "${VERSION#v}" ]]; then
+  fail "refusing to downgrade the installed agent"
+fi
+
+case "$(uname -m)" in
+  x86_64|amd64) RID=linux-x64 ;;
+  aarch64|arm64) RID=linux-arm64 ;;
+  *) fail "unsupported architecture: $(uname -m)" ;;
+esac
+ASSET="lumora-agent-$RID.tar.gz"
+BASE="https://github.com/$REPO/releases/download/$VERSION"
+TMP="$(mktemp -d /var/tmp/lumora-agent-update.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir "$TMP/payload"
+curl --fail --silent --show-error --location --max-time 120 -o "$TMP/$ASSET" "$BASE/$ASSET"
+curl --fail --silent --show-error --location --max-time 30 -o "$TMP/checksums.txt" "$BASE/checksums.txt"
+curl --fail --silent --show-error --location --max-time 30 -o "$TMP/$ASSET.attestation.jsonl" "$BASE/$ASSET.attestation.jsonl"
+awk -v asset="$ASSET" '$2 == asset { print $1 "  " $2; found=1 } END { exit !found }' "$TMP/checksums.txt" \
+  | (cd "$TMP" && sha256sum --check --status -) || fail "release checksum verification failed"
+gh attestation verify "$TMP/$ASSET" --repo "$REPO" --bundle "$TMP/$ASSET.attestation.jsonl" \
+  --signer-workflow "$SIGNER_WORKFLOW" --source-ref "refs/tags/$VERSION" >/dev/null \
+  || fail "release provenance verification failed"
+
+tar -tzf "$TMP/$ASSET" | awk '
+  $0 == "./" { next }
+  $0 == "./lumora-agent" { binary=1; next }
+  $0 == "./lumora-agent-updater" { wrapper=1; next }
+  $0 == "./lumora-agent-updater-apply" { worker=1; next }
+  { exit 1 }
+  END { if (!binary || !wrapper || !worker) exit 1 }
+' || fail "release archive contains unexpected files"
+tar -xzf "$TMP/$ASSET" -C "$TMP/payload" ./lumora-agent
+[[ -f "$TMP/payload/lumora-agent" && ! -L "$TMP/payload/lumora-agent" ]] || fail "agent binary missing from archive"
+
+install -d -o root -g root -m 755 "/etc/systemd/system/$SERVICE.service.d"
+cat > "/etc/systemd/system/$SERVICE.service.d/30-test-cgroups.conf" <<'UNIT'
+[Service]
+# Delegate only the controllers used to constrain isolated test-server processes.
+Delegate=cpu memory pids
+UNIT
+systemctl daemon-reload
+
+install -d -o root -g root -m 700 "$STATE_DIR"
+install -d -o root -g root -m 755 "$INSTALL_DIR"
+[[ -x "$INSTALL_DIR/lumora-agent" ]] || fail "installed agent binary is missing; refusing update without rollback source"
+install -m 755 "$TMP/payload/lumora-agent" "$INSTALL_DIR/lumora-agent.new"
+if [[ -f "$INSTALL_DIR/lumora-agent" ]]; then
+  install -m 755 "$INSTALL_DIR/lumora-agent" "$STATE_DIR/lumora-agent.previous.new"
+  mv -f "$STATE_DIR/lumora-agent.previous.new" "$STATE_DIR/lumora-agent.previous"
+fi
+
+systemctl stop "$SERVICE"
+rm -f "$HEALTH_FILE"
+mv -f "$INSTALL_DIR/lumora-agent.new" "$INSTALL_DIR/lumora-agent"
+systemctl start "$SERVICE" || true
+healthy=0
+for _ in {1..30}; do
+  if ! systemctl is-active --quiet "$SERVICE"; then
+    break
+  fi
+  if [[ -f "$HEALTH_FILE" ]] && [[ "$(cat "$HEALTH_FILE")" == "${VERSION#v}" ]]; then
+    healthy=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$healthy" != 1 ]]; then
+  echo "new agent did not become active; restoring previous version" >&2
+  systemctl stop "$SERVICE" 2>/dev/null || true
+  if [[ -f "$STATE_DIR/lumora-agent.previous" ]]; then
+    install -m 755 "$STATE_DIR/lumora-agent.previous" "$INSTALL_DIR/lumora-agent.restore"
+    mv -f "$INSTALL_DIR/lumora-agent.restore" "$INSTALL_DIR/lumora-agent"
+    systemctl start "$SERVICE" || true
+  fi
+  fail "update rolled back"
+fi
+echo "Updated Lumora Agent to $VERSION"

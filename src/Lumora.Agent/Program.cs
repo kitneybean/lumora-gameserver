@@ -10,6 +10,9 @@ var configPath = options.GetValueOrDefault("config") ?? Environment.GetEnvironme
 
 switch (command)
 {
+    case "apply-windows-update":
+        return await WindowsAgentUpdaterProcess.ApplyAsync(args.Skip(1).ToArray());
+
     case "version" or "--version":
         Console.WriteLine(AgentInfo.Version);
         return 0;

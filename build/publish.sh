@@ -14,6 +14,8 @@ for RID in "$@"; do
   if [[ "$RID" == win-* ]]; then
     (cd "$DIR" && zip -q -r "$OUT/lumora-agent-$RID.zip" .)
   else
+    install -m 755 "$ROOT/deploy/lumora-agent-updater" "$DIR/lumora-agent-updater"
+    install -m 755 "$ROOT/deploy/lumora-agent-updater-apply" "$DIR/lumora-agent-updater-apply"
     tar -czf "$OUT/lumora-agent-$RID.tar.gz" -C "$DIR" .
   fi
 done

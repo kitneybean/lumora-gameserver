@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   release:
@@ -33,6 +35,24 @@ jobs:
       - name: Publish
         working-directory: lumora-gameserver
         run: bash build/publish.sh "${GITHUB_REF_NAME#v}" linux-x64 linux-arm64 win-x64
+
+      - name: Attest release packages
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            ${{ github.workspace }}/lumora-gameserver/artifacts/lumora-agent-*.tar.gz
+            ${{ github.workspace }}/lumora-gameserver/artifacts/lumora-agent-*.zip
+
+      - name: Export package attestations for unauthenticated verification
+        working-directory: lumora-gameserver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for asset in artifacts/lumora-agent-*.tar.gz artifacts/lumora-agent-*.zip; do
+            gh attestation download "$asset" --repo "$GITHUB_REPOSITORY" --predicate-type https://slsa.dev/provenance/v1
+            digest="$(sha256sum "$asset" | cut -d' ' -f1)"
+            mv "sha256:$digest.jsonl" "$asset.attestation.jsonl"
+          done
 
       - name: Create release
         working-directory: lumora-gameserver

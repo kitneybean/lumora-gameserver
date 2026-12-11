@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Public, sudo-allowlisted request shim. The apply worker is not sudo-allowlisted.
+set -euo pipefail
+
+WORKER="/usr/local/libexec/lumora-agent-updater-apply"
+VERSION="${1:-}"
+[[ $# -eq 1 && "$VERSION" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] \
+  || { echo "usage: lumora-agent-updater vMAJOR.MINOR.PATCH" >&2; exit 2; }
+[[ "$(id -u)" == 0 ]] || { echo "must run as root" >&2; exit 1; }
+[[ -x "$WORKER" ]] || { echo "verified updater worker is not installed" >&2; exit 1; }
+command -v systemd-run >/dev/null || { echo "systemd-run is required" >&2; exit 1; }
+
+UNIT="lumora-agent-update-${VERSION//./-}"
+systemd-run --quiet --no-block --collect --unit="$UNIT" "$WORKER" "$VERSION" \
+  || { echo "could not queue the isolated update job" >&2; exit 1; }
+echo "Queued verified update $VERSION"

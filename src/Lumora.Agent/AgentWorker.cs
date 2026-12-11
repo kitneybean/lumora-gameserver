@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Lumora.Contracts;
 using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Extensions.Hosting.WindowsServices;
 
 namespace Lumora.Agent;
 
@@ -66,16 +68,17 @@ public sealed class AgentWorker(AgentConfig config, AgentPaths paths, ILoggerFac
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         _log.LogInformation("Stopping game servers…");
-        await Task.WhenAll(_servers.Values.Select(s => s.ShutdownAsync()));
-        await FlushAsync(CancellationToken.None);
+        await base.StopAsync(cancellationToken);
         if (_hub is not null)
             await _hub.DisposeAsync();
-        await base.StopAsync(cancellationToken);
+        await Task.WhenAll(_servers.Values.Select(s => s.ShutdownAsync()));
+        await FlushAsync(CancellationToken.None);
     }
 
     private async Task HelloAsync(CancellationToken ct)
     {
         var configs = await _hub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, MachineInfo.Read(paths.Root), ct);
+        await File.WriteAllTextAsync(Path.Combine(paths.Root, "agent-connected-version"), AgentInfo.Version, ct);
         var wanted = configs.Select(c => c.ServerId).ToHashSet();
         foreach (var c in configs)
             Apply(c);
@@ -108,26 +111,51 @@ public sealed class AgentWorker(AgentConfig config, AgentPaths paths, ILoggerFac
     private async Task<AgentResult> RemoveAsync(Guid id, bool deleteFiles)
     {
         if (!_servers.TryRemove(id, out var server))
+        {
+            if (deleteFiles)
+                DeleteServerData(id);
             return AgentResult.Success;
+        }
         _log.LogInformation("Server {Id} is no longer assigned to this agent", id);
         await server.DisposeAsync();
-        if (deleteFiles && Directory.Exists(server.Dir))
-            Directory.Delete(server.Dir, true);
+        if (deleteFiles)
+            DeleteServerData(id);
         return AgentResult.Success;
+    }
+
+    private void DeleteServerData(Guid id)
+    {
+        var serverDir = paths.ServerDir(id);
+        if (Directory.Exists(serverDir))
+            Directory.Delete(serverDir, true);
+        var backupDir = paths.BackupDir(id);
+        if (Directory.Exists(backupDir))
+            Directory.Delete(backupDir, true);
     }
 
     private void RegisterHandlers()
     {
         AgentResult With(Guid id, Func<ManagedServer, AgentResult> action) =>
             _servers.TryGetValue(id, out var s) ? Safe(() => action(s)) : AgentResult.Fail("Этот сервер не назначен агенту.");
+        AgentResult WithOperation(Guid id, Guid operationId, Func<ManagedServer, Guid, AgentResult> action) =>
+            _servers.TryGetValue(id, out var s)
+                ? Safe(() => action(s, operationId)) with { OperationId = operationId }
+                : AgentResult.Fail("Этот сервер не назначен агенту.") with { OperationId = operationId };
 
         _hub.On<ManagedServerConfigDto, AgentResult>(AgentMethods.ApplyConfig, c => Safe(() => Apply(c)));
+        _hub.On<string, Task<AgentResult>>(AgentMethods.UpdateAgent, RequestUpdateAsync);
+        _hub.On<AgentUpdateRequest, Task<AgentResult>>(AgentMethods.UpdateWindowsAgent, RequestWindowsUpdateAsync);
         _hub.On<Guid, bool, AgentResult>(AgentMethods.RemoveServer, (id, delete) => RemoveAsync(id, delete));
         _hub.On<Guid, AgentResult>(AgentMethods.Install, id => With(id, s => s.Install()));
         _hub.On<Guid, AgentResult>(AgentMethods.Start, id => With(id, s => s.Start()));
         _hub.On<Guid, AgentResult>(AgentMethods.Stop, id => With(id, s => s.Stop()));
         _hub.On<Guid, AgentResult>(AgentMethods.Restart, id => With(id, s => s.Restart()));
         _hub.On<Guid, AgentResult>(AgentMethods.Kill, id => With(id, s => s.Kill()));
+        _hub.On<Guid, Guid, AgentResult>(AgentMethods.InstallWithOperation, (id, op) => WithOperation(id, op, (s, operationId) => s.Install(operationId)));
+        _hub.On<Guid, Guid, AgentResult>(AgentMethods.StartWithOperation, (id, op) => WithOperation(id, op, (s, operationId) => s.Start(operationId)));
+        _hub.On<Guid, Guid, AgentResult>(AgentMethods.StopWithOperation, (id, op) => WithOperation(id, op, (s, operationId) => s.Stop(operationId)));
+        _hub.On<Guid, Guid, AgentResult>(AgentMethods.RestartWithOperation, (id, op) => WithOperation(id, op, (s, operationId) => s.Restart(operationId)));
+        _hub.On<Guid, Guid, AgentResult>(AgentMethods.KillWithOperation, (id, op) => WithOperation(id, op, (s, operationId) => s.Kill(operationId)));
         _hub.On<Guid, string, AgentResult>(AgentMethods.SendCommand, (id, cmd) => With(id, s => s.SendCommand(cmd)));
         _hub.On<Guid, string[]>(AgentMethods.GetConsole, id => _servers.TryGetValue(id, out var s) ? s.ConsoleSnapshot() : []);
         _hub.On<Guid, string, ServerFileListDto>(AgentMethods.ListFiles, (id, path) =>
@@ -141,6 +169,67 @@ public sealed class AgentWorker(AgentConfig config, AgentPaths paths, ILoggerFac
         _hub.On<Guid, AgentResult>(AgentMethods.CreateBackup, id => With(id, s => s.CreateBackup()));
         _hub.On<Guid, string, AgentResult>(AgentMethods.RestoreBackup, (id, name) => With(id, s => s.RestoreBackup(name)));
         _hub.On<Guid, string, AgentResult>(AgentMethods.DeleteBackup, (id, name) => With(id, s => s.DeleteBackup(name)));
+    }
+
+    private async Task<AgentResult> RequestUpdateAsync(string version)
+    {
+        if (!OperatingSystem.IsLinux())
+            return AgentResult.Fail("Удалённое обновление пока поддерживается только на Linux.");
+        if (!LinuxAgentUpdaterProcess.IsValidVersion(version))
+            return AgentResult.Fail("Некорректная версия релиза.");
+
+        var sudo = File.Exists("/usr/bin/sudo") ? "/usr/bin/sudo" : "/bin/sudo";
+        if (!File.Exists(sudo))
+            return AgentResult.Fail("На машине не найден sudo.");
+        var helper = "/usr/local/sbin/lumora-agent-updater";
+        if (!File.Exists(helper))
+            return AgentResult.Fail("Привилегированный updater не установлен. Выполните одноразовую миграцию агента от root.");
+
+        try
+        {
+            var start = LinuxAgentUpdaterProcess.CreateStartInfo(sudo, helper, version);
+            using var process = Process.Start(start);
+            if (process is null)
+                return AgentResult.Fail("Не удалось запустить updater.");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+            await process.WaitForExitAsync(timeout.Token);
+            var detail = (await stdout + await stderr).Trim();
+            return process.ExitCode == 0
+                ? AgentResult.Success
+                : AgentResult.Fail(string.IsNullOrWhiteSpace(detail) ? "Updater отклонил запрос." : detail[..Math.Min(detail.Length, 500)]);
+        }
+        catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception or OperationCanceledException)
+        {
+            return AgentResult.Fail(e is OperationCanceledException ? "Updater не ответил за 15 секунд." : $"Не удалось выполнить updater: {e.Message}");
+        }
+    }
+
+    private Task<AgentResult> RequestWindowsUpdateAsync(AgentUpdateRequest request)
+    {
+        if (!OperatingSystem.IsWindows())
+            return Task.FromResult(AgentResult.Fail("Запрос Windows-updater получен на неподдерживаемой системе."));
+        if (!LinuxAgentUpdaterProcess.IsValidVersion(request.Version))
+            return Task.FromResult(AgentResult.Fail("Некорректная версия релиза."));
+        if (!WindowsAgentUpdaterProcess.IsValidRepository(request.Repository))
+            return Task.FromResult(AgentResult.Fail("Некорректный репозиторий релиза."));
+        if (!WindowsServiceHelpers.IsWindowsService())
+            return Task.FromResult(AgentResult.Fail("Windows-updater работает только для агента, установленного как служба LumoraAgent."));
+
+        try
+        {
+            var executable = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(executable) || !File.Exists(executable))
+                return Task.FromResult(AgentResult.Fail("Не удалось определить исполняемый файл агента."));
+            WindowsAgentUpdaterProcess.Queue(executable, request.Version, request.Repository);
+            return Task.FromResult(AgentResult.Success);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _log.LogWarning(e, "Could not queue Windows Agent update");
+            return Task.FromResult(AgentResult.Fail("Не удалось поставить Windows-updater в очередь. Проверьте права службы LumoraAgent."));
+        }
     }
 
     private AgentResult Safe(Func<AgentResult> action) =>
@@ -212,6 +301,10 @@ public sealed class AgentWorker(AgentConfig config, AgentPaths paths, ILoggerFac
             {
                 try
                 {
+                    if (s.EnforceTestLease())
+                        continue;
+                    if (s.EnforceTestIdleTimeout(DateTimeOffset.UtcNow))
+                        continue;
                     foreach (var t in s.Config.BackupTimes)
                         if (Schedule.Crossed(t, TimeSpan.Zero, last, now))
                             s.CreateBackup("по расписанию");
@@ -259,7 +352,8 @@ public static class MachineInfo
         }
         catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { }
         return new AgentMachineDto(AgentInfo.Version, RuntimeInformation.OSDescription, RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
-            Environment.MachineName, Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024 * 1024), free, total);
+            Environment.MachineName, Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024 * 1024), free, total,
+            ["operation-ids-v1"]);
     }
 
     private static (long Idle, long Total)? _lastCpu;

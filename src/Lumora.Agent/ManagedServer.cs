@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using Lumora.Contracts;
+using Lumora.Shared;
 
 namespace Lumora.Agent;
 
@@ -15,6 +17,7 @@ namespace Lumora.Agent;
 public sealed class ManagedServer : IAsyncDisposable
 {
     private const int ConsoleCapacity = 2000;
+    private const long TestDirectoryLimitMb = TestServerLimits.DiskLimitMb;
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(90);
 
     private readonly AgentPaths _paths;
@@ -23,12 +26,18 @@ public sealed class ManagedServer : IAsyncDisposable
     private readonly Action _changed;
     private readonly SemaphoreSlim _op = new(1, 1);
     private readonly LinkedList<string> _console = new();
+    private readonly LinkedList<AgentOperationEventDto> _recentOperations = new();
+    private readonly object _operationTraceLock = new();
     private readonly ConcurrentQueue<string> _pending = new();
     private readonly HashSet<string> _players = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<DateTimeOffset> _crashes = [];
     private readonly CancellationTokenSource _life = new();
+    private int _testLeaseStopQueued;
+    private int _testIdleStopQueued;
+    private DateTimeOffset? _testIdleSince;
 
     private Process? _process;
+    private LinuxTestCgroup? _testCgroup;
     private bool _stopRequested;
     private TaskCompletionSource? _saved;
     private TimeSpan _lastCpu;
@@ -36,6 +45,7 @@ public sealed class ManagedServer : IAsyncDisposable
     private double _cpu;
     private long _diskMb;
     private DateTimeOffset _diskAt;
+    private int _diskScanActive;
 
     public ManagedServer(ManagedServerConfigDto config, AgentPaths paths, Installer installer, ILogger logger, Action changed)
     {
@@ -57,6 +67,7 @@ public sealed class ManagedServer : IAsyncDisposable
     public string? Activity { get; private set; }
     public int? Progress { get; private set; }
     public string? LastError { get; private set; }
+    public Guid? LastOperationId { get; private set; }
     public DateTimeOffset? StartedAt { get; private set; }
     public bool IsRunning => _process is { HasExited: false };
 
@@ -74,27 +85,46 @@ public sealed class ManagedServer : IAsyncDisposable
             {
                 p.Refresh();
                 memory = p.WorkingSet64 / (1024 * 1024);
-                var now = DateTimeOffset.UtcNow;
+                var sampleTime = DateTimeOffset.UtcNow;
                 var cpu = p.TotalProcessorTime;
                 if (_lastCpuAt != default)
                 {
-                    var wall = (now - _lastCpuAt).TotalMilliseconds;
+                    var wall = (sampleTime - _lastCpuAt).TotalMilliseconds;
                     if (wall > 0)
                         _cpu = Math.Round(Math.Clamp((cpu - _lastCpu).TotalMilliseconds / wall / Environment.ProcessorCount * 100, 0, 100), 1);
                 }
                 _lastCpu = cpu;
-                _lastCpuAt = now;
+                _lastCpuAt = sampleTime;
             }
             catch (InvalidOperationException) { }
         }
         else
             _cpu = 0;
-        if (DateTimeOffset.UtcNow - _diskAt > TimeSpan.FromMinutes(5))
+        var diskCheckTime = DateTimeOffset.UtcNow;
+        var diskScanInterval = Config.IsTestInstance ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(5);
+        if (diskCheckTime - _diskAt > diskScanInterval && Interlocked.CompareExchange(ref _diskScanActive, 1, 0) == 0)
         {
-            _diskAt = DateTimeOffset.UtcNow;
-            _ = Task.Run(() => _diskMb = DirectorySizeMb(Dir));
+            _diskAt = diskCheckTime;
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    if (TryDirectorySizeMb(Dir, out var sizeMb))
+                    {
+                        _diskMb = sizeMb;
+                        if (Config.IsTestInstance && sizeMb >= TestDirectoryLimitMb && IsRunning)
+                            StopForDiskLimit(sizeMb);
+                    }
+                    else if (Config.IsTestInstance && IsRunning)
+                        StopForDiskLimit(null);
+                }
+                finally { Volatile.Write(ref _diskScanActive, 0); }
+            });
         }
-        return new ServerStatusReportDto(Id, State, Activity, Progress, Marker?.BuildId, Marker?.Revision, players, _cpu, memory, _diskMb, StartedAt, LastError);
+        AgentOperationEventDto[] operations;
+        lock (_operationTraceLock)
+            operations = _recentOperations.ToArray();
+        return new ServerStatusReportDto(Id, State, Activity, Progress, Marker?.BuildId, Marker?.Revision, players, _cpu, memory, _diskMb, StartedAt, LastError, LastOperationId, operations);
     }
 
     /// <summary>Console lines produced since the last call (sent to the site in batches).</summary>
@@ -138,9 +168,18 @@ public sealed class ManagedServer : IAsyncDisposable
     public void ApplyConfig(ManagedServerConfigDto config)
     {
         var eulaChanged = config.EulaAccepted != Config.EulaAccepted;
+        var leaseChanged = config.TestExpiresAt != Config.TestExpiresAt;
         Config = config;
+        if (leaseChanged)
+            Interlocked.Exchange(ref _testLeaseStopQueued, 0);
         if (eulaChanged && Marker is not null)
             WriteEula();
+        if (Config.IsTestInstance)
+        {
+            WriteTestWhitelist();
+            if (IsRunning)
+                WriteLine("whitelist reload");
+        }
         _changed();
     }
 
@@ -150,23 +189,34 @@ public sealed class ManagedServer : IAsyncDisposable
     // ---------------- Lifecycle (background operations) ----------------
 
     /// <summary>Starts a background operation unless another one is running.</summary>
-    private AgentResult Run(string name, Func<CancellationToken, Task> work)
+    private AgentResult Run(string name, Func<CancellationToken, Task> work, Guid? operationId = null)
     {
         if (!_op.Wait(0))
-            return AgentResult.Fail("Сервер занят другой операцией, подождите.");
+            return AgentResult.Fail("Сервер занят другой операцией, подождите.") with { OperationId = operationId };
+        LastOperationId = operationId;
+        LastError = null;
+        RecordOperation(operationId, name, "accepted");
+        _changed();
+        _logger.LogInformation("Server operation {OperationId} {Operation} accepted for {ServerId}", operationId, name, Id);
         _ = Task.Run(async () =>
         {
             try
             {
-                LastError = null;
                 await work(_life.Token);
+                RecordOperation(operationId, name, "completed");
+                _logger.LogInformation("Server operation {OperationId} {Operation} completed for {ServerId}", operationId, name, Id);
             }
-            catch (OperationCanceledException) when (_life.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (_life.IsCancellationRequested)
+            {
+                RecordOperation(operationId, name, "cancelled");
+                _logger.LogInformation("Server operation {OperationId} {Operation} cancelled for {ServerId}", operationId, name, Id);
+            }
             catch (Exception e)
             {
+                RecordOperation(operationId, name, "failed");
                 LastError = e is AgentException ? e.Message : $"{name}: {e.Message}";
                 Note($"Ошибка: {LastError}");
-                _logger.LogWarning(e, "{Operation} failed for server {ServerId}", name, Id);
+                _logger.LogWarning(e, "Server operation {OperationId} {Operation} failed for {ServerId}", operationId, name, Id);
                 if (State is ManagedServerState.Installing or ManagedServerState.Starting && !IsRunning)
                     SetState(Marker is null ? ManagedServerState.NotInstalled : ManagedServerState.Stopped);
                 else
@@ -177,55 +227,142 @@ public sealed class ManagedServer : IAsyncDisposable
                 _op.Release();
             }
         });
-        return AgentResult.Success;
+        return AgentResult.Success with { OperationId = operationId };
     }
 
-    public AgentResult Install() => Run("Установка", async ct =>
+    private void RecordOperation(Guid? operationId, string operation, string outcome)
     {
-        var wasRunning = IsRunning;
-        if (wasRunning)
-            await StopCoreAsync(ct);
-        SetState(ManagedServerState.Installing, "Установка", 0);
-        Note("Установка и обновление сервера…");
-        Marker = await _installer.InstallAsync(Id, Dir, (a, p) => SetState(ManagedServerState.Installing, a, p), Note, ct);
-        WriteProperties();
-        WriteEula();
-        SetState(ManagedServerState.Stopped);
-        if (wasRunning)
-            await StartCoreAsync(ct);
-    });
+        if (operationId is null)
+            return;
+        var label = operation switch
+        {
+            var value when value.StartsWith("Установка", StringComparison.Ordinal) => "install",
+            var value when value.StartsWith("Запуск", StringComparison.Ordinal) => "start",
+            var value when value.StartsWith("Остановка", StringComparison.Ordinal) => "stop",
+            var value when value.StartsWith("Перезапуск", StringComparison.Ordinal) => "restart",
+            var value when value.StartsWith("Бэкап", StringComparison.Ordinal) => "backup",
+            var value when value.StartsWith("Восстановление", StringComparison.Ordinal) => "restore",
+            var value when value.StartsWith("Дисковый лимит", StringComparison.Ordinal) => "disk_limit_stop",
+            _ => "other",
+        };
+        lock (_operationTraceLock)
+        {
+            _recentOperations.AddLast(new AgentOperationEventDto(DateTimeOffset.UtcNow, operationId, label, outcome));
+            while (_recentOperations.Count > 20)
+                _recentOperations.RemoveFirst();
+        }
+    }
 
-    public AgentResult Start()
+    public AgentResult Install(Guid? operationId = null)
     {
+        var lease = TestLeaseResult(operationId);
+        if (!lease.Ok)
+            return lease;
+        return Run("Установка", async ct =>
+        {
+            var wasRunning = IsRunning;
+            if (wasRunning)
+                await StopCoreAsync(ct);
+            SetState(ManagedServerState.Installing, "Установка", 0);
+            Note("Установка и обновление сервера…");
+            Marker = await _installer.InstallAsync(Id, Dir, (a, p) => SetState(ManagedServerState.Installing, a, p), Note, ct);
+            WriteProperties();
+            WriteEula();
+            SetState(ManagedServerState.Stopped);
+            if (wasRunning)
+                await StartCoreAsync(ct);
+        }, operationId);
+    }
+
+    public AgentResult Start(Guid? operationId = null)
+    {
+        var lease = TestLeaseResult(operationId);
+        if (!lease.Ok)
+            return lease;
         if (IsRunning)
             return AgentResult.Fail("Сервер уже запущен.");
         if (Marker is null)
             return AgentResult.Fail("Сервер ещё не установлен: нажмите «Установить».");
         if (!Config.EulaAccepted)
             return AgentResult.Fail("Сначала примите EULA Minecraft в настройках сервера.");
-        return Run("Запуск", StartCoreAsync);
+        return Run("Запуск", StartCoreAsync, operationId);
     }
 
-    public AgentResult Stop() => IsRunning ? Run("Остановка", StopCoreAsync) : AgentResult.Fail("Сервер не запущен.");
+    public AgentResult Stop(Guid? operationId = null) => IsRunning ? Run("Остановка", StopCoreAsync, operationId) : AgentResult.Fail("Сервер не запущен.") with { OperationId = operationId };
 
-    public AgentResult Restart() => Marker is null
-        ? AgentResult.Fail("Сервер ещё не установлен.")
-        : Run("Перезапуск", async ct =>
+    public AgentResult Restart(Guid? operationId = null)
+    {
+        var lease = TestLeaseResult(operationId);
+        if (!lease.Ok)
+            return lease;
+        return Marker is null
+            ? AgentResult.Fail("Сервер ещё не установлен.") with { OperationId = operationId }
+            : Run("Перезапуск", async ct =>
         {
             if (IsRunning)
                 await StopCoreAsync(ct);
             await StartCoreAsync(ct);
-        });
+        }, operationId);
+    }
 
-    public AgentResult Kill()
+    public bool EnforceTestLease()
+    {
+        if (!Config.IsTestInstance || Config.TestExpiresAt is not { } expiresAt
+            || DateTimeOffset.UtcNow < expiresAt)
+            return false;
+
+        if (!IsRunning || Interlocked.CompareExchange(ref _testLeaseStopQueued, 1, 0) != 0)
+            return true;
+
+        var result = Stop(Guid.NewGuid());
+        if (!result.Ok)
+        {
+            Interlocked.Exchange(ref _testLeaseStopQueued, 0);
+            _logger.LogWarning("Could not stop expired test server {ServerId}: {Reason}", Id, result.Error);
+        }
+        else
+            _logger.LogInformation("Stopping test server {ServerId} because its lease expired at {ExpiresAt}", Id, expiresAt);
+        return true;
+    }
+
+    public bool EnforceTestIdleTimeout(DateTimeOffset now)
+    {
+        if (!Config.IsTestInstance || !IsRunning || _testIdleSince is not { } idleSince
+            || now - idleSince < TimeSpan.FromMinutes(TestServerLimits.IdleStopMinutes))
+            return false;
+
+        if (Interlocked.CompareExchange(ref _testIdleStopQueued, 1, 0) != 0)
+            return true;
+
+        Note($"Тестовый сервер простаивал {TestServerLimits.IdleStopMinutes} минут без игроков; штатно останавливаю, мир и файлы сохраняются.");
+        var result = Stop(Guid.NewGuid());
+        if (!result.Ok)
+        {
+            Interlocked.Exchange(ref _testIdleStopQueued, 0);
+            _logger.LogWarning("Could not stop idle test server {ServerId}: {Reason}", Id, result.Error);
+        }
+        else
+            _logger.LogInformation("Stopping test server {ServerId} after {IdleMinutes} minutes without players", Id, TestServerLimits.IdleStopMinutes);
+        return true;
+    }
+
+    private AgentResult TestLeaseResult(Guid? operationId)
+    {
+        if (Config.IsTestInstance && Config.TestExpiresAt is { } expiresAt && DateTimeOffset.UtcNow >= expiresAt)
+            return AgentResult.Fail($"Срок тестового сервера истёк {expiresAt.ToLocalTime():dd.MM.yyyy HH:mm}. Продлите его в панели перед запуском или установкой.") with { OperationId = operationId };
+        return AgentResult.Success with { OperationId = operationId };
+    }
+
+    public AgentResult Kill(Guid? operationId = null)
     {
         if (!IsRunning)
-            return AgentResult.Fail("Сервер не запущен.");
+            return AgentResult.Fail("Сервер не запущен.") with { OperationId = operationId };
         _stopRequested = true;
         Note("Процесс остановлен принудительно.");
         try { _process!.Kill(entireProcessTree: true); }
         catch (InvalidOperationException) { }
-        return AgentResult.Success;
+        _logger.LogWarning("Server operation {OperationId} forced stop for {ServerId}", operationId, Id);
+        return AgentResult.Success with { OperationId = operationId };
     }
 
     public AgentResult SendCommand(string command)
@@ -250,16 +387,27 @@ public sealed class ManagedServer : IAsyncDisposable
 
     private async Task StartCoreAsync(CancellationToken ct)
     {
+        var lease = TestLeaseResult(null);
+        if (!lease.Ok)
+            throw new AgentException(lease.Error!);
         if (Marker is null)
             throw new AgentException("Сервер не установлен.");
         if (!Config.EulaAccepted)
             throw new AgentException("EULA не принята.");
+        if (Config.IsTestInstance)
+        {
+            if (!TryDirectorySizeMb(Dir, out var sizeMb))
+                throw new AgentException("Не удалось проверить размер тестового каталога; запуск запрещён до успешной проверки диска.");
+            if (sizeMb >= TestDirectoryLimitMb)
+                throw new AgentException($"Тестовый каталог занимает {sizeMb} МБ и достиг лимита {TestDirectoryLimitMb} МБ. Удалите старые данные или пересоздайте тестовый сервер.");
+        }
         WriteProperties();
         WriteEula();
         var java = _installer.JavaExecutable(Marker.JavaMajorVersion);
         if (java.Length == 0)
             java = await _installer.EnsureJavaAsync(Marker.JavaMajorVersion, Note, ct);
 
+        var testCgroup = Config.IsTestInstance ? LinuxTestCgroup.Create(Id, Config.MemoryMb) : null;
         var psi = new ProcessStartInfo(java)
         {
             WorkingDirectory = Dir,
@@ -279,17 +427,45 @@ public sealed class ManagedServer : IAsyncDisposable
         _stopRequested = false;
         SetState(ManagedServerState.Starting, "Запуск");
         Note($"Запуск: {Path.GetFileName(java)} {string.Join(' ', psi.ArgumentList)}");
-        var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        var process = new Process { StartInfo = psi };
+        try
+        {
+            if (!process.Start())
+                throw new AgentException("Не удалось запустить Java.");
+        }
+        catch
+        {
+            testCgroup?.Dispose();
+            process.Dispose();
+            throw;
+        }
+        _process = process;
+        _testCgroup = testCgroup;
+        StartedAt = DateTimeOffset.UtcNow;
+        _lastCpuAt = default;
+        try
+        {
+            testCgroup?.Attach(process.Id);
+        }
+        catch
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            try { process.WaitForExit(); } catch { }
+            _process = null;
+            _testCgroup = null;
+            StartedAt = null;
+            testCgroup?.Dispose();
+            process.Dispose();
+            throw;
+        }
         process.OutputDataReceived += (_, e) => OnOutput(e.Data);
         process.ErrorDataReceived += (_, e) => OnOutput(e.Data);
         process.Exited += (_, _) => OnExited(process);
-        if (!process.Start())
-            throw new AgentException("Не удалось запустить Java.");
-        _process = process;
-        StartedAt = DateTimeOffset.UtcNow;
-        _lastCpuAt = default;
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
+        process.EnableRaisingEvents = true;
+        if (process.HasExited)
+            OnExited(process);
     }
 
     internal IEnumerable<string> JvmArguments()
@@ -342,19 +518,28 @@ public sealed class ManagedServer : IAsyncDisposable
         Log(line);
         if (State == ManagedServerState.Starting && LogParser.IsReady(line))
         {
+            lock (_players)
+                _testIdleSince = _players.Count == 0 ? DateTimeOffset.UtcNow : null;
             SetState(ManagedServerState.Running);
             Note("Сервер готов принимать игроков.");
         }
         else if (LogParser.JoinedPlayer(line) is { } joined)
         {
             lock (_players)
+            {
                 _players.Add(joined);
+                _testIdleSince = null;
+            }
             _changed();
         }
         else if (LogParser.LeftPlayer(line) is { } left)
         {
             lock (_players)
+            {
                 _players.Remove(left);
+                if (_players.Count == 0)
+                    _testIdleSince = DateTimeOffset.UtcNow;
+            }
             _changed();
         }
         else if (LogParser.IsSaved(line))
@@ -369,9 +554,15 @@ public sealed class ManagedServer : IAsyncDisposable
         if (!ReferenceEquals(process, _process))
             return;
         _process = null;
+        _testCgroup?.Dispose();
+        _testCgroup = null;
         StartedAt = null;
         lock (_players)
+        {
             _players.Clear();
+            _testIdleSince = null;
+        }
+        Interlocked.Exchange(ref _testIdleStopQueued, 0);
         if (_stopRequested || _life.IsCancellationRequested)
         {
             Note($"Сервер остановлен (код {code}).");
@@ -433,11 +624,25 @@ public sealed class ManagedServer : IAsyncDisposable
         }
         foreach (var (k, v) in Config.Properties)
             props.Set(k, v);
+        if (Config.IsTestInstance)
+        {
+            props.Set("white-list", "true");
+            props.Set("enforce-whitelist", "true");
+            WriteTestWhitelist();
+        }
         // Lumora needs these: players are checked by the site through authlib-injector.
         props.Set("server-port", Config.Port.ToString());
         props.Set("online-mode", "true");
         props.Set("enforce-secure-profile", "false");
         props.Save(path);
+    }
+
+    private void WriteTestWhitelist()
+    {
+        var entries = (Config.TestWhitelist ?? [])
+            .Select(player => new { uuid = player.ProfileId.ToString("D"), name = player.Name })
+            .ToArray();
+        File.WriteAllText(Path.Combine(Dir, "whitelist.json"), JsonSerializer.Serialize(entries));
     }
 
     private void WriteEula() =>
@@ -630,6 +835,9 @@ public sealed class ManagedServer : IAsyncDisposable
     /// <summary>Stops the game properly when the agent shuts down or the server is taken away from this machine.</summary>
     public async Task ShutdownAsync()
     {
+        // Interrupt long installs/backups first so they release the operation gate and
+        // the Minecraft process can then receive its normal save-and-stop command.
+        await _life.CancelAsync();
         await _op.WaitAsync();
         try
         {
@@ -649,15 +857,43 @@ public sealed class ManagedServer : IAsyncDisposable
         _life.Dispose();
     }
 
-    private static long DirectorySizeMb(string dir)
+    private static bool TryDirectorySizeMb(string dir, out long sizeMb)
     {
         try
         {
-            return new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length) / (1024 * 1024);
+            long bytes = 0;
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+                IgnoreInaccessible = false,
+            };
+            foreach (var file in new DirectoryInfo(dir).EnumerateFiles("*", options))
+                bytes = checked(bytes + file.Length);
+            sizeMb = bytes / (1024 * 1024);
+            return true;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OverflowException)
         {
-            return 0;
+            sizeMb = 0;
+            return false;
         }
+    }
+
+    private void StopForDiskLimit(long? sizeMb)
+    {
+        var detail = sizeMb is { } size
+            ? $"Дисковый предел тестового сервера достигнут: {size} МБ из {TestDirectoryLimitMb} МБ. Сервер остановлен штатно."
+            : "Не удалось проверить размер каталога тестового сервера; сервер остановлен для защиты диска.";
+        var result = Run("Дисковый лимит тестового сервера", async ct =>
+        {
+            if (!IsRunning) return;
+            LastError = detail;
+            Note(detail);
+            await StopCoreAsync(ct);
+            _changed();
+        });
+        if (!result.Ok)
+            _logger.LogWarning("Test server disk guard deferred for {ServerId}: {Reason}", Id, result.Error);
     }
 }
