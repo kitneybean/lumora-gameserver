@@ -19,6 +19,7 @@ public sealed class ManagedServer : IAsyncDisposable
     private const int ConsoleCapacity = 2000;
     private const long TestDirectoryLimitMb = TestServerLimits.DiskLimitMb;
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(90);
+    private static readonly SemaphoreSlim TestInstallLock = new(1, 1);
 
     private readonly AgentPaths _paths;
     private readonly Installer _installer;
@@ -112,8 +113,13 @@ public sealed class ManagedServer : IAsyncDisposable
                     if (TryDirectorySizeMb(Dir, out var sizeMb))
                     {
                         _diskMb = sizeMb;
-                        if (Config.IsTestInstance && sizeMb >= TestDirectoryLimitMb && IsRunning)
-                            StopForDiskLimit(sizeMb);
+                        if (Config.IsTestInstance && IsRunning)
+                        {
+                            if (!TryAvailableDiskMb(Dir, out var freeMb))
+                                StopForDiskLimit(null);
+                            else if (sizeMb >= TestDirectoryLimitMb || freeMb < TestServerLimits.MinimumFreeDiskMb)
+                                StopForDiskLimit(sizeMb, freeMb);
+                        }
                     }
                     else if (Config.IsTestInstance && IsRunning)
                         StopForDiskLimit(null);
@@ -260,17 +266,30 @@ public sealed class ManagedServer : IAsyncDisposable
             return lease;
         return Run("Установка", async ct =>
         {
-            var wasRunning = IsRunning;
-            if (wasRunning)
-                await StopCoreAsync(ct);
-            SetState(ManagedServerState.Installing, "Установка", 0);
-            Note("Установка и обновление сервера…");
-            Marker = await _installer.InstallAsync(Id, Dir, (a, p) => SetState(ManagedServerState.Installing, a, p), Note, ct);
-            WriteProperties();
-            WriteEula();
-            SetState(ManagedServerState.Stopped);
-            if (wasRunning)
-                await StartCoreAsync(ct);
+            var isTestInstance = Config.IsTestInstance;
+            if (isTestInstance)
+                await TestInstallLock.WaitAsync(ct);
+            try
+            {
+                if (isTestInstance)
+                    EnsureTestDiskCapacity();
+                var wasRunning = IsRunning;
+                if (wasRunning)
+                    await StopCoreAsync(ct);
+                SetState(ManagedServerState.Installing, "Установка", 0);
+                Note("Установка и обновление сервера…");
+                Marker = await _installer.InstallAsync(Id, Dir, (a, p) => SetState(ManagedServerState.Installing, a, p), Note, ct);
+                WriteProperties();
+                WriteEula();
+                SetState(ManagedServerState.Stopped);
+                if (wasRunning)
+                    await StartCoreAsync(ct);
+            }
+            finally
+            {
+                if (isTestInstance)
+                    TestInstallLock.Release();
+            }
         }, operationId);
     }
 
@@ -400,6 +419,10 @@ public sealed class ManagedServer : IAsyncDisposable
                 throw new AgentException("Не удалось проверить размер тестового каталога; запуск запрещён до успешной проверки диска.");
             if (sizeMb >= TestDirectoryLimitMb)
                 throw new AgentException($"Тестовый каталог занимает {sizeMb} МБ и достиг лимита {TestDirectoryLimitMb} МБ. Удалите старые данные или пересоздайте тестовый сервер.");
+            if (!TryAvailableDiskMb(Dir, out var freeMb))
+                throw new AgentException("Не удалось проверить свободное место на томе тестового сервера; запуск запрещён.");
+            if (freeMb < TestServerLimits.MinimumFreeDiskMb)
+                throw new AgentException($"На томе тестового сервера осталось {freeMb} МБ; для безопасного запуска требуется минимум {TestServerLimits.MinimumFreeDiskMb} МБ.");
         }
         WriteProperties();
         WriteEula();
@@ -880,11 +903,51 @@ public sealed class ManagedServer : IAsyncDisposable
         }
     }
 
+    private static bool TryAvailableDiskMb(string dir, out long freeMb)
+    {
+        try
+        {
+            var fullPath = Path.GetFullPath(dir);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var separator = Path.DirectorySeparatorChar;
+            var drive = DriveInfo.GetDrives()
+                .Where(candidate =>
+                {
+                    var name = Path.GetFullPath(candidate.Name).TrimEnd(separator);
+                    return fullPath.Equals(name, comparison) || fullPath.StartsWith(name + separator, comparison);
+                })
+                .OrderByDescending(candidate => candidate.Name.Length)
+                .FirstOrDefault(candidate => candidate.IsReady);
+            if (drive is null)
+            {
+                freeMb = 0;
+                return false;
+            }
+            freeMb = drive.AvailableFreeSpace / (1024 * 1024);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            freeMb = 0;
+            return false;
+        }
+    }
+
+    private void EnsureTestDiskCapacity()
+    {
+        if (!TryDirectorySizeMb(Dir, out var sizeMb) || !TryAvailableDiskMb(Dir, out var freeMb))
+            throw new AgentException("Не удалось проверить место на диске тестового сервера; установка запрещена.");
+        var remainingInstanceBudget = Math.Max(0, TestDirectoryLimitMb - sizeMb);
+        var requiredFreeMb = remainingInstanceBudget + TestServerLimits.MinimumFreeDiskMb;
+        if (freeMb < requiredFreeMb)
+            throw new AgentException($"Недостаточно свободного места для безопасной установки тестового сервера: доступно {freeMb} МБ, нужно не менее {requiredFreeMb} МБ (до лимита каталога {TestDirectoryLimitMb} МБ плюс резерв {TestServerLimits.MinimumFreeDiskMb} МБ).");
+    }
+
     private void StopForDiskLimit(long? sizeMb)
     {
         var detail = sizeMb is { } size
             ? $"Дисковый предел тестового сервера достигнут: {size} МБ из {TestDirectoryLimitMb} МБ. Сервер остановлен штатно."
-            : "Не удалось проверить размер каталога тестового сервера; сервер остановлен для защиты диска.";
+            : "Не удалось проверить размер тестового каталога или свободное место тома; сервер остановлен для защиты диска.";
         var result = Run("Дисковый лимит тестового сервера", async ct =>
         {
             if (!IsRunning) return;
@@ -895,5 +958,25 @@ public sealed class ManagedServer : IAsyncDisposable
         });
         if (!result.Ok)
             _logger.LogWarning("Test server disk guard deferred for {ServerId}: {Reason}", Id, result.Error);
+    }
+
+    private void StopForDiskLimit(long sizeMb, long freeMb)
+    {
+        if (sizeMb < TestDirectoryLimitMb)
+        {
+            var detail = $"На томе тестового сервера осталось {freeMb} МБ; свободный резерв должен быть не меньше {TestServerLimits.MinimumFreeDiskMb} МБ. Сервер остановлен штатно.";
+            var result = Run("Резерв свободного места тестового сервера", async ct =>
+            {
+                if (!IsRunning) return;
+                LastError = detail;
+                Note(detail);
+                await StopCoreAsync(ct);
+                _changed();
+            });
+            if (!result.Ok)
+                _logger.LogWarning("Test server disk reserve stop deferred for {ServerId}: {Reason}", Id, result.Error);
+            return;
+        }
+        StopForDiskLimit(sizeMb);
     }
 }
