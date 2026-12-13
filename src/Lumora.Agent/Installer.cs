@@ -177,31 +177,50 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
         await site.DownloadAsync(url, installer, sha1, HashAlgorithmName.SHA1, ct);
         log($"Запускаю установщик NeoForge {version}…");
         var errorLines = new List<string>();
+        var diagnosticOutputLines = new List<string>();
         var errorLock = new object();
+        void AddDiagnostic(List<string> lines, string value)
+        {
+            var detail = value.Trim();
+            if (detail.Length == 0)
+                return;
+            if (detail.Length > 300)
+                detail = detail[..300];
+            lock (errorLock)
+            {
+                if (lines.Count == 20)
+                    lines.RemoveAt(0);
+                lines.Add(detail);
+            }
+        }
         // NeoForge lists every extracted file on stdout, so keep its concise messages there.
-        // Always preserve stderr separately: the useful failure detail is often indented.
+        // Keep only diagnostic-looking indented output; the useful failure detail is often there.
         var code = await RunAsync(java, ["-jar", installer, "--installServer", dir], dir,
-            line => { if (line.Length > 0 && !char.IsWhiteSpace(line[0])) log(line); },
+            line =>
+            {
+                if (line.Length > 0 && !char.IsWhiteSpace(line[0]))
+                    log(line);
+                if (LooksLikeDiagnostic(line))
+                    AddDiagnostic(diagnosticOutputLines, line);
+            },
             line =>
             {
                 if (string.IsNullOrWhiteSpace(line))
                     return;
-                var detail = line.Trim();
-                lock (errorLock)
-                {
-                    if (errorLines.Count == 20)
-                        errorLines.RemoveAt(0);
-                    errorLines.Add(detail.Length > 500 ? detail[..500] : detail);
-                }
-                log($"[NeoForge stderr] {detail}");
+                AddDiagnostic(errorLines, line);
+                log($"[NeoForge stderr] {line.Trim()}");
             }, ct);
         if (code != 0 || !File.Exists(Path.Combine(dir, NeoForgeArgsFile(version))))
         {
+            var installerLog = Path.Combine(dir, Path.GetFileName(installer) + ".log");
+            var installerLogTail = await ReadTailLinesAsync(installerLog, 8, ct);
             string[] details;
             lock (errorLock)
-                details = errorLines.ToArray();
-            var reason = details.Length == 0 ? "" : $" Вывод ошибки: {string.Join(" | ", details.TakeLast(8))}";
-            throw new AgentException($"Установщик NeoForge завершился с кодом {code}.{reason} Подробности — в консоли сервера.");
+                details = errorLines.Concat(diagnosticOutputLines).Concat(installerLogTail).Distinct(StringComparer.Ordinal).TakeLast(8).ToArray();
+            var reason = details.Length == 0
+                ? $" Подробный вывод не найден; проверьте файл {Path.GetFileName(installerLog)} в каталоге сервера."
+                : $" Последние сообщения: {string.Join(" | ", details)}";
+            throw new AgentException($"Установщик NeoForge завершился с кодом {code}.{reason}");
         }
         foreach (var junk in new[] { "run.sh", "run.bat", "user_jvm_args.txt" })
         {
@@ -212,6 +231,50 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
         }
         foreach (var log2 in Directory.EnumerateFiles(dir, "*installer*.log"))
             File.Delete(log2);
+    }
+
+    private static bool LooksLikeDiagnostic(string line) =>
+        line.Contains("error", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("exception", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("failed", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("failure", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("unsupported", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("not found", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("unable", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("could not", StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<string[]> ReadTailLinesAsync(string path, int limit, CancellationToken ct)
+    {
+        if (!File.Exists(path))
+            return [];
+        try
+        {
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length > 256 * 1024)
+                stream.Seek(-256 * 1024, SeekOrigin.End);
+            using var reader = new StreamReader(stream);
+            var lines = new Queue<string>(limit);
+            while (await reader.ReadLineAsync(ct) is { } line)
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+                line = line.Trim();
+                if (line.Length > 300)
+                    line = line[..300];
+                if (lines.Count == limit)
+                    lines.Dequeue();
+                lines.Enqueue(line);
+            }
+            return lines.ToArray();
+        }
+        catch (IOException)
+        {
+            return [];
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return [];
+        }
     }
 
     private async Task InstallVanillaAsync(string dir, string version, CancellationToken ct)
