@@ -17,4 +17,4 @@ sha256sum ~/lumora-agent
 sudo /usr/local/sbin/lumora-update-test-agent --binary "$HOME/lumora-agent" --sha256 <SHA256> --version 0.2.3
 ```
 
-The installed helper must remain root-owned and not writable by group or other users. The candidate must be owned by the account invoking `sudo`. This restarts only `lumora-agent-test.service`. Do not use this script for `lumora-agent.service`, production servers, or a public release. A public release/tag still requires the owner's separate approval.
+The installed helper must remain root-owned and not writable by group or other users. The candidate must remain a regular file owned by a non-root account in that account's home; the helper copies it into a protected temporary directory and verifies its SHA-256 before use. This restarts only `lumora-agent-test.service`. Do not use this script for `lumora-agent.service`, production servers, or a public release. A public release/tag still requires the owner's separate approval.

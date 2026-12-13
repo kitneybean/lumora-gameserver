@@ -49,9 +49,8 @@ CANDIDATE="$(realpath -e -- "$BINARY")"
 CANDIDATE_OWNER="$(stat -c '%U' "$CANDIDATE")"
 CANDIDATE_HOME="$(getent passwd "$CANDIDATE_OWNER" | cut -d: -f6)"
 [[ -n "$CANDIDATE_HOME" && "$CANDIDATE_OWNER" != root && "$CANDIDATE" == "$CANDIDATE_HOME"/* \
-  && "$CANDIDATE_OWNER" == "$SUDO_USER" \
   && -f "$CANDIDATE" && ! -L "$BINARY" ]] \
-  || { echo "Candidate must be a regular file in the invoking sudo user's home and owned by that user." >&2; exit 1; }
+  || { echo "Candidate must be a regular file in a non-root user's home and owned by that user." >&2; exit 1; }
 
 [[ -x "$INSTALL_DIR/lumora-agent" && -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" \
   && "$(stat -c '%U' "$CONFIG_FILE")" == root ]] || { echo "Test-agent binary or root-owned config is missing." >&2; exit 1; }
