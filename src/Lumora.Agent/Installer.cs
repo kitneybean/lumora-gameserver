@@ -176,11 +176,33 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
         }
         await site.DownloadAsync(url, installer, sha1, HashAlgorithmName.SHA1, ct);
         log($"Запускаю установщик NeoForge {version}…");
-        // The installer lists every extracted file; keep only its own messages.
+        var errorLines = new List<string>();
+        var errorLock = new object();
+        // NeoForge lists every extracted file on stdout, so keep its concise messages there.
+        // Always preserve stderr separately: the useful failure detail is often indented.
         var code = await RunAsync(java, ["-jar", installer, "--installServer", dir], dir,
-            line => { if (line.Length > 0 && !char.IsWhiteSpace(line[0])) log(line); }, ct);
+            line => { if (line.Length > 0 && !char.IsWhiteSpace(line[0])) log(line); },
+            line =>
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    return;
+                var detail = line.Trim();
+                lock (errorLock)
+                {
+                    if (errorLines.Count == 20)
+                        errorLines.RemoveAt(0);
+                    errorLines.Add(detail.Length > 500 ? detail[..500] : detail);
+                }
+                log($"[NeoForge stderr] {detail}");
+            }, ct);
         if (code != 0 || !File.Exists(Path.Combine(dir, NeoForgeArgsFile(version))))
-            throw new AgentException($"Установщик NeoForge завершился с кодом {code}. Подробности — в консоли сервера.");
+        {
+            string[] details;
+            lock (errorLock)
+                details = errorLines.ToArray();
+            var reason = details.Length == 0 ? "" : $" Вывод ошибки: {string.Join(" | ", details.TakeLast(8))}";
+            throw new AgentException($"Установщик NeoForge завершился с кодом {code}.{reason} Подробности — в консоли сервера.");
+        }
         foreach (var junk in new[] { "run.sh", "run.bat", "user_jvm_args.txt" })
         {
             // The agent starts Java itself; these scripts would only confuse whoever looks into the folder.
@@ -247,7 +269,8 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
 
     // ---------------- Processes ----------------
 
-    private static async Task<int> RunAsync(string exe, IEnumerable<string> args, string cwd, Action<string> log, CancellationToken ct)
+    private static async Task<int> RunAsync(string exe, IEnumerable<string> args, string cwd,
+        Action<string> log, Action<string> logError, CancellationToken ct)
     {
         var psi = new ProcessStartInfo(exe)
         {
@@ -261,12 +284,14 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
             psi.ArgumentList.Add(a);
         using var process = Process.Start(psi) ?? throw new AgentException($"Не удалось запустить {exe}.");
         process.OutputDataReceived += (_, e) => { if (e.Data is not null) log(LogParser.Clean(e.Data)); };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) log(LogParser.Clean(e.Data)); };
+        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) logError(LogParser.Clean(e.Data)); };
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         try
         {
             await process.WaitForExitAsync(ct);
+            // Drain asynchronous stdout/stderr callbacks before the caller reads captured diagnostics.
+            process.WaitForExit();
         }
         catch (OperationCanceledException)
         {
