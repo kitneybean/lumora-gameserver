@@ -177,6 +177,9 @@ public sealed class AgentWorker(AgentConfig config, AgentPaths paths, ILoggerFac
             return AgentResult.Fail("Удалённое обновление пока поддерживается только на Linux.");
         if (!LinuxAgentUpdaterProcess.IsValidVersion(version))
             return AgentResult.Fail("Некорректная версия релиза.");
+        var service = LinuxAgentUpdaterProcess.CurrentServiceName();
+        if (service is null)
+            return AgentResult.Fail("Не удалось определить systemd-службу этого агента.");
 
         var sudo = File.Exists("/usr/bin/sudo") ? "/usr/bin/sudo" : "/bin/sudo";
         if (!File.Exists(sudo))
@@ -187,7 +190,7 @@ public sealed class AgentWorker(AgentConfig config, AgentPaths paths, ILoggerFac
 
         try
         {
-            var start = LinuxAgentUpdaterProcess.CreateStartInfo(sudo, helper, version);
+            var start = LinuxAgentUpdaterProcess.CreateStartInfo(sudo, helper, version, service);
             using var process = Process.Start(start);
             if (process is null)
                 return AgentResult.Fail("Не удалось запустить updater.");
@@ -353,7 +356,7 @@ public static class MachineInfo
         catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { }
         return new AgentMachineDto(AgentInfo.Version, RuntimeInformation.OSDescription, RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
             Environment.MachineName, Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024 * 1024), free, total,
-            ["operation-ids-v1"]);
+            ["operation-ids-v1"], OperatingSystem.IsLinux() ? LinuxAgentUpdaterProcess.CurrentServiceName() : null);
     }
 
     private static (long Idle, long Total)? _lastCpu;

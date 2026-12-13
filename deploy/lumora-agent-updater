@@ -4,13 +4,24 @@ set -euo pipefail
 
 WORKER="/usr/local/libexec/lumora-agent-updater-apply"
 VERSION="${1:-}"
-[[ $# -eq 1 && "$VERSION" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] \
-  || { echo "usage: lumora-agent-updater vMAJOR.MINOR.PATCH" >&2; exit 2; }
+SERVICE="${2:-}"
+[[ $# -eq 2 && "$VERSION" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ \
+  && "$SERVICE" =~ ^lumora-agent(-[a-z0-9-]+)?\.service$ ]] \
+  || { echo "usage: lumora-agent-updater vMAJOR.MINOR.PATCH lumora-agent[-name].service" >&2; exit 2; }
 [[ "$(id -u)" == 0 ]] || { echo "must run as root" >&2; exit 1; }
 [[ -x "$WORKER" ]] || { echo "verified updater worker is not installed" >&2; exit 1; }
 command -v systemd-run >/dev/null || { echo "systemd-run is required" >&2; exit 1; }
+[[ "$(systemctl show -p ActiveState --value "$SERVICE")" == "active" ]] \
+  || { echo "target agent service is not active" >&2; exit 1; }
+SERVICE_USER="$(systemctl show -p User --value "$SERVICE")"
+[[ -n "$SERVICE_USER" && "${SUDO_USER:-}" == "$SERVICE_USER" ]] \
+  || { echo "requesting user does not own the target agent service" >&2; exit 1; }
 
-UNIT="lumora-agent-update-${VERSION//./-}"
-systemd-run --quiet --no-block --collect --unit="$UNIT" "$WORKER" "$VERSION" \
+SERVICE_ID="${SERVICE%.service}"
+SERVICE_SUFFIX="${SERVICE_ID#lumora-agent}"
+SERVICE_SUFFIX="${SERVICE_SUFFIX#-}"
+SERVICE_SUFFIX="${SERVICE_SUFFIX:-main}"
+UNIT="lumora-agent-update-${SERVICE_SUFFIX}-${VERSION//./-}"
+systemd-run --quiet --no-block --collect --unit="$UNIT" "$WORKER" "$VERSION" "$SERVICE" \
   || { echo "could not queue the isolated update job" >&2; exit 1; }
-echo "Queued verified update $VERSION"
+echo "Queued verified update $VERSION for $SERVICE"

@@ -4,21 +4,42 @@ set -euo pipefail
 
 REPO="kitneybean/lumora-gameserver"
 SIGNER_WORKFLOW="kitneybean/lumora-gameserver/.github/workflows/release.yml"
-INSTALL_DIR="/opt/lumora-agent"
-SERVICE="lumora-agent"
-STATE_DIR="/var/lib/lumora-agent-updater"
-HEALTH_FILE="/var/lib/lumora-agent/agent-connected-version"
+STATE_ROOT="/var/lib/lumora-agent-updater"
 
 fail() { echo "lumora-agent-updater: $*" >&2; exit 1; }
 [[ "$(id -u)" == 0 ]] || fail "must run as root"
 VERSION="${1:-}"
-[[ $# -eq 1 && "$VERSION" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || fail "invalid release tag"
-for tool in curl tar sha256sum gh python3 systemctl flock install; do
+SERVICE="${2:-}"
+[[ $# -eq 2 && "$VERSION" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ \
+  && "$SERVICE" =~ ^lumora-agent(-[a-z0-9-]+)?\.service$ ]] || fail "invalid release tag or service"
+for tool in curl tar sha256sum gh python3 systemctl flock install stat; do
   command -v "$tool" >/dev/null || fail "required tool not found: $tool"
 done
 gh attestation verify --help >/dev/null 2>&1 || fail "GitHub CLI with attestation support is required"
 
-exec 9>/run/lock/lumora-agent-updater.lock
+SERVICE_ID="${SERVICE%.service}"
+INSTALL_DIR="/opt/$SERVICE_ID"
+CONFIG_FILE="/etc/$SERVICE_ID/agent.json"
+[[ -x "$INSTALL_DIR/lumora-agent" && -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" \
+  && "$(stat -c '%U' "$CONFIG_FILE")" == root ]] || fail "agent binary or root-owned config is missing"
+EXEC_START="$(systemctl show -p ExecStart --value "$SERVICE")"
+[[ "$EXEC_START" == *"$INSTALL_DIR/lumora-agent"* && "$EXEC_START" == *"$CONFIG_FILE"* ]] \
+  || fail "target unit does not point to its dedicated installation and config"
+SERVICE_USER="$(systemctl show -p User --value "$SERVICE")"
+[[ -n "$SERVICE_USER" && "$SERVICE_USER" != root ]] || fail "target agent must run as a dedicated user"
+DATA_DIR="$(python3 - "$CONFIG_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    data = json.load(source)
+print(data.get("DataPath", ""))
+PY
+)"
+[[ "$DATA_DIR" == /* && -d "$DATA_DIR" && ! -L "$DATA_DIR" \
+  && "$(stat -c '%U' "$DATA_DIR")" == "$SERVICE_USER" ]] || fail "agent data directory is invalid"
+STATE_DIR="$STATE_ROOT/$SERVICE_ID"
+HEALTH_FILE="$DATA_DIR/agent-connected-version"
+
+exec 9>"/run/lock/lumora-agent-updater-${SERVICE_ID}.lock"
 flock -n 9 || fail "another update is already running"
 LATEST="$(curl --fail --silent --show-error --location --max-time 20 -H 'Accept: application/vnd.github+json' \
   "https://api.github.com/repos/$REPO/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
@@ -61,8 +82,8 @@ tar -tzf "$TMP/$ASSET" | awk '
 tar -xzf "$TMP/$ASSET" -C "$TMP/payload" ./lumora-agent
 [[ -f "$TMP/payload/lumora-agent" && ! -L "$TMP/payload/lumora-agent" ]] || fail "agent binary missing from archive"
 
-install -d -o root -g root -m 755 "/etc/systemd/system/$SERVICE.service.d"
-cat > "/etc/systemd/system/$SERVICE.service.d/30-test-cgroups.conf" <<'UNIT'
+install -d -o root -g root -m 755 "/etc/systemd/system/$SERVICE.d"
+cat > "/etc/systemd/system/$SERVICE.d/30-test-cgroups.conf" <<'UNIT'
 [Service]
 # Delegate only the controllers used to constrain isolated test-server processes.
 Delegate=cpu memory pids
