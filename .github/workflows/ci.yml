@@ -25,6 +25,7 @@ jobs:
         run: |
           bash -n deploy/lumora-agent-updater
           bash -n deploy/lumora-agent-updater-apply
+          bash -n deploy/update-test-agent.sh
       - name: Test
         working-directory: lumora-gameserver
         run: dotnet test
