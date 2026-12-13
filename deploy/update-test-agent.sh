@@ -10,6 +10,7 @@ CONFIG_FILE=/etc/lumora-agent-test/agent.json
 DATA_DIR=/var/lib/lumora-agent-test
 STATE_DIR=/var/lib/lumora-agent-test-updater
 HEALTH_FILE="$DATA_DIR/agent-connected-version"
+TRUSTED_SCRIPT=/usr/local/sbin/lumora-update-test-agent
 
 usage() {
   echo "Usage: sudo $0 --binary PATH --sha256 HASH --version MAJOR.MINOR.PATCH" >&2
@@ -27,6 +28,19 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$(id -u)" == 0 ]] || { echo "Run with sudo." >&2; exit 1; }
+[[ ! -L "${BASH_SOURCE[0]}" ]] || { echo "The updater must not be invoked through a symlink." >&2; exit 1; }
+SCRIPT_PATH="$(realpath -e -- "${BASH_SOURCE[0]}")"
+[[ "$SCRIPT_PATH" == "$TRUSTED_SCRIPT" && "$(stat -c '%U' "$SCRIPT_PATH")" == root ]] \
+  || { echo "Install the updater as root at $TRUSTED_SCRIPT before running it." >&2; exit 1; }
+SCRIPT_MODE="$(stat -c '%a' "$SCRIPT_PATH")"
+(( (8#$SCRIPT_MODE & 0022) == 0 )) || { echo "The updater must not be group- or world-writable." >&2; exit 1; }
+for directory in /usr/local /usr/local/sbin; do
+  [[ "$(stat -c '%U' "$directory")" == root ]] \
+    || { echo "Untrusted updater directory: $directory is not root-owned." >&2; exit 1; }
+  DIRECTORY_MODE="$(stat -c '%a' "$directory")"
+  (( (8#$DIRECTORY_MODE & 0022) == 0 )) \
+    || { echo "Untrusted updater directory: $directory is group- or world-writable." >&2; exit 1; }
+done
 [[ -n "$BINARY" && "$EXPECTED_SHA256" =~ ^[[:xdigit:]]{64}$ \
   && "$EXPECTED_VERSION" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || usage
 [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]] || { echo "Run this command through sudo from the candidate owner's account." >&2; exit 1; }
@@ -35,8 +49,9 @@ CANDIDATE="$(realpath -e -- "$BINARY")"
 CANDIDATE_OWNER="$(stat -c '%U' "$CANDIDATE")"
 CANDIDATE_HOME="$(getent passwd "$CANDIDATE_OWNER" | cut -d: -f6)"
 [[ -n "$CANDIDATE_HOME" && "$CANDIDATE_OWNER" != root && "$CANDIDATE" == "$CANDIDATE_HOME"/* \
+  && "$CANDIDATE_OWNER" == "$SUDO_USER" \
   && -f "$CANDIDATE" && ! -L "$BINARY" ]] \
-  || { echo "Candidate must be a regular file in a non-root user's home and owned by that user." >&2; exit 1; }
+  || { echo "Candidate must be a regular file in the invoking sudo user's home and owned by that user." >&2; exit 1; }
 
 [[ -x "$INSTALL_DIR/lumora-agent" && -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" \
   && "$(stat -c '%U' "$CONFIG_FILE")" == root ]] || { echo "Test-agent binary or root-owned config is missing." >&2; exit 1; }
