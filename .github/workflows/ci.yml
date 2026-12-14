@@ -26,6 +26,13 @@ jobs:
           bash -n deploy/lumora-agent-updater
           bash -n deploy/lumora-agent-updater-apply
           bash -n deploy/update-test-agent.sh
+          bash -n tests/scripts/update-test-agent-container-smoke.sh
+      - name: Smoke-test isolated test-agent updater
+        run: |
+          for scenario in success bad-hash rollback; do
+            docker run --rm --mount "type=bind,source=${GITHUB_WORKSPACE}/lumora-gameserver,target=/repo,readonly" \
+              python:3.12-slim bash /repo/tests/scripts/update-test-agent-container-smoke.sh "$scenario"
+          done
       - name: Test
         working-directory: lumora-gameserver
         run: dotnet test

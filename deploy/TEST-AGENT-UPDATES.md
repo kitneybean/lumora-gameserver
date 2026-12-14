@@ -18,3 +18,15 @@ sudo /usr/local/sbin/lumora-update-test-agent --binary "$HOME/lumora-agent" --sh
 ```
 
 The installed helper must remain root-owned and not writable by group or other users. The candidate must remain a regular file owned by a non-root account in that account's home; the helper copies it into a protected temporary directory and verifies its SHA-256 before use. This restarts only `lumora-agent-test.service`. Do not use this script for `lumora-agent.service`, production servers, or a public release. A public release/tag still requires the owner's separate approval.
+
+## Disposable container smoke test
+
+The container harness exercises the updater's checksum rejection, successful install, and failed-health-check rollback branches. It installs the updater at its required root-owned path and mocks `systemctl`; it does not verify real systemd behavior. From the repository root, run each scenario in a fresh disposable container:
+
+```sh
+docker run --rm --mount "type=bind,source=$PWD,target=/repo,readonly" python:3.12-slim bash /repo/tests/scripts/update-test-agent-container-smoke.sh success
+docker run --rm --mount "type=bind,source=$PWD,target=/repo,readonly" python:3.12-slim bash /repo/tests/scripts/update-test-agent-container-smoke.sh bad-hash
+docker run --rm --mount "type=bind,source=$PWD,target=/repo,readonly" python:3.12-slim bash /repo/tests/scripts/update-test-agent-container-smoke.sh rollback
+```
+
+This complements, but does not replace, a live test-agent update on the isolated game host.
