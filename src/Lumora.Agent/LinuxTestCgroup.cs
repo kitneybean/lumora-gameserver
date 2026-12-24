@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 
 namespace Lumora.Agent;
 
@@ -10,14 +12,20 @@ internal sealed class LinuxTestCgroup : IDisposable
     private const long CpuQuotaMicros = 200_000; // 2 CPU cores per isolated test server.
     private const long CpuPeriodMicros = 100_000;
     private const int MaxProcesses = 512;
+    private const int SignalContinue = 18;
     private static readonly object Gate = new();
     private static string? _delegatedRoot;
     private readonly string _path;
+    private readonly Action<string>? _log;
     private bool _disposed;
 
-    private LinuxTestCgroup(string path) => _path = path;
+    private LinuxTestCgroup(string path, Action<string>? log)
+    {
+        _path = path;
+        _log = log;
+    }
 
-    public static LinuxTestCgroup Create(Guid serverId, int javaHeapMb)
+    public static LinuxTestCgroup Create(Guid serverId, int javaHeapMb, Action<string>? log = null)
     {
         if (!OperatingSystem.IsLinux())
             throw new AgentException("Запуск тестового сервера с лимитами ресурсов сейчас поддерживается только на Linux с systemd и cgroup v2.");
@@ -53,7 +61,9 @@ internal sealed class LinuxTestCgroup : IDisposable
                 Write(path, "memory.swap.max", "0");
                 Write(path, "cpu.max", $"{CpuQuotaMicros} {CpuPeriodMicros}");
                 Write(path, "pids.max", MaxProcesses.ToString(CultureInfo.InvariantCulture));
-                return new LinuxTestCgroup(path);
+                if (!File.Exists(Path.Combine(path, "cgroup.kill")))
+                    throw Unsupported("the kernel does not provide cgroup.kill, so leftover test processes cannot be safely cleaned up");
+                return new LinuxTestCgroup(path, log);
             }
             catch
             {
@@ -63,17 +73,48 @@ internal sealed class LinuxTestCgroup : IDisposable
         }
     }
 
-    public void Attach(int processId)
+    public void AttachBeforeExec(int processId, Action verifyLaunchAllowed)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(LinuxTestCgroup));
+        WaitForStoppedProcess(processId);
         Write(_path, "cgroup.procs", processId.ToString(CultureInfo.InvariantCulture));
+        verifyLaunchAllowed();
+        if (ContinueProcess(processId, SignalContinue) != 0)
+            throw Unsupported($"cannot resume the test process after applying its resource limits (errno {Marshal.GetLastPInvokeError()})");
     }
+
+    private static void WaitForStoppedProcess(int processId)
+    {
+        var timeout = Stopwatch.StartNew();
+        while (timeout.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            string stat;
+            try { stat = File.ReadAllText($"/proc/{processId}/stat"); }
+            catch (IOException) { throw Unsupported("the gated test process exited before resource limits were applied"); }
+            catch (UnauthorizedAccessException) { throw Unsupported("cannot inspect the gated test process before applying resource limits"); }
+
+            var close = stat.LastIndexOf(')');
+            var fields = close >= 0 ? stat[(close + 1)..].TrimStart() : string.Empty;
+            if (fields.Length == 0)
+                throw Unsupported("cannot read the gated test process state");
+            if (fields[0] is 'T' or 't')
+                return;
+            Thread.Sleep(10);
+        }
+        throw Unsupported("the test process did not enter its pre-exec pause before the timeout");
+    }
+
+    [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static extern int ContinueProcess(int processId, int signal);
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        lock (Gate) TryRemove(_path);
+        string? cleanupWarning;
+        lock (Gate) cleanupWarning = KillAndRemove(_path);
+        if (cleanupWarning is not null)
+            _log?.Invoke(cleanupWarning);
     }
 
     private static string EnsureDelegatedRoot()
@@ -153,4 +194,34 @@ internal sealed class LinuxTestCgroup : IDisposable
         try { if (Directory.Exists(path)) Directory.Delete(path); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
+
+    private static string? KillAndRemove(string path)
+    {
+        string? warning = null;
+        try
+        {
+            var eventsPath = Path.Combine(path, "cgroup.events");
+            var killPath = Path.Combine(path, "cgroup.kill");
+            if (File.Exists(eventsPath) && File.Exists(killPath) && IsPopulated(eventsPath))
+            {
+                File.WriteAllText(killPath, "1");
+                var timeout = Stopwatch.StartNew();
+                while (timeout.Elapsed < TimeSpan.FromSeconds(3) && IsPopulated(eventsPath))
+                    Thread.Sleep(10);
+                if (IsPopulated(eventsPath))
+                    warning = "Тестовый сервер завершился, но процессы в его cgroup остались; повторный запуск будет заблокирован до очистки.";
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Removal below will fail while a process remains; the next start then fails closed.
+            warning = $"Не удалось очистить процессы тестового сервера из cgroup: {e.Message}";
+        }
+
+        TryRemove(path);
+        return Directory.Exists(path) ? warning ?? "Не удалось удалить cgroup тестового сервера; повторный запуск будет заблокирован." : null;
+    }
+
+    private static bool IsPopulated(string eventsPath) => File.ReadLines(eventsPath)
+        .Any(line => line.Equals("populated 1", StringComparison.Ordinal));
 }

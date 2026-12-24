@@ -18,15 +18,26 @@ jobs:
       # Lumora.Contracts and Lumora.Shared live in lumora-auth, checked out side by side as in the local layout.
       - uses: actions/checkout@v5
         with:
+          persist-credentials: false
           path: lumora-gameserver
+      - name: Read committed release lock
+        id: pin
+        run: python3 lumora-gameserver/build/release_pin.py read --source lumora-gameserver --select-sdk
       - uses: actions/checkout@v5
         with:
-          repository: ${{ vars.LUMORA_AUTH_REPO || format('{0}/lumora-auth', github.repository_owner) }}
+          persist-credentials: false
+          repository: ${{ steps.pin.outputs.auth_repository }}
+          ref: ${{ steps.pin.outputs.auth_revision }}
           path: lumora-auth
           token: ${{ secrets.LUMORA_AUTH_TOKEN || github.token }}
       - uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: ${{ steps.pin.outputs.dotnet_sdk }}
+
+      - name: Verify release inputs
+        run: |
+          python3 lumora-gameserver/build/release_pin.py verify --source lumora-gameserver --auth lumora-auth \
+            --kind gameserver-agent --receipt "$RUNNER_TEMP/release-revisions.json"
 
       - name: Test
         working-directory: lumora-gameserver
@@ -34,7 +45,11 @@ jobs:
 
       - name: Publish
         working-directory: lumora-gameserver
-        run: bash build/publish.sh "${GITHUB_REF_NAME#v}" linux-x64 linux-arm64 win-x64
+        env:
+          VERSION: ${{ steps.pin.outputs.version }}
+        run: |
+          bash build/publish.sh "$VERSION" linux-x64 linux-arm64 win-x64
+          cp "$RUNNER_TEMP/release-revisions.json" artifacts/
 
       - name: Attest release packages
         uses: actions/attest@v4
@@ -54,8 +69,11 @@ jobs:
             mv "sha256:$digest.jsonl" "$asset.attestation.jsonl"
           done
 
+      - name: Verify complete asset set and source receipt
+        run: python3 -B lumora-gameserver/build/verify_agent_release.py lumora-gameserver/artifacts lumora-gameserver
+
       - name: Create release
         working-directory: lumora-gameserver
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" artifacts/* --title "Lumora Agent $GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" artifacts/* --verify-tag --title "Lumora Agent $GITHUB_REF_NAME" --generate-notes

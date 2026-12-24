@@ -12,10 +12,84 @@ VERSION="${1:-}"
 SERVICE="${2:-}"
 [[ $# -eq 2 && "$VERSION" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ \
   && "$SERVICE" =~ ^lumora-agent(-[a-z0-9-]+)?\.service$ ]] || fail "invalid release tag or service"
-for tool in curl tar sha256sum gh python3 systemctl flock install stat; do
+for tool in sha256sum gh python3 systemctl flock install stat timeout; do
   command -v "$tool" >/dev/null || fail "required tool not found: $tool"
 done
 gh attestation verify --help >/dev/null 2>&1 || fail "GitHub CLI with attestation support is required"
+
+download_limited() {
+  local url="$1" destination="$2" limit="$3" timeout="$4"
+  shift 4
+  python3 - "$url" "$destination" "$limit" "$timeout" "$@" <<'PY' || fail "download failed, redirected outside the GitHub allowlist, or exceeded its byte limit: $url"
+import os
+import sys
+import urllib.parse
+import urllib.request
+
+url, destination = sys.argv[1:3]
+limit, timeout = int(sys.argv[3]), float(sys.argv[4])
+allowed_hosts = {host.lower() for host in sys.argv[5:]}
+
+def validate_url(value):
+    parsed = urllib.parse.urlsplit(value)
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("invalid redirect port") from error
+    if (parsed.scheme != "https" or parsed.hostname is None
+            or parsed.hostname.lower() not in allowed_hosts
+            or port not in (None, 443) or parsed.username is not None
+            or parsed.password is not None or parsed.fragment):
+        raise ValueError("URL is outside the permitted HTTPS origins")
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        super().__init__()
+        self.hops = 0
+
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        validate_url(new_url)
+        self.hops += 1
+        if self.hops > 5:
+            raise ValueError("too many redirects")
+        return super().redirect_request(request, response, code, message, headers, new_url)
+
+created = False
+try:
+    validate_url(url)
+    request = urllib.request.Request(url, headers={"User-Agent": "LumoraAgentUpdater/1.0",
+        "Accept": "application/vnd.github+json"})
+    opener = urllib.request.build_opener(SafeRedirect())
+    copied = 0
+    with opener.open(request, timeout=timeout) as response:
+        validate_url(response.geturl())
+        if not 200 <= response.status < 300:
+            raise ValueError("unexpected HTTP status")
+        with open(destination, "xb") as output:
+            created = True
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                if len(chunk) > limit - copied:
+                    raise ValueError("download exceeds configured byte limit")
+                output.write(chunk)
+                copied += len(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+    if copied == 0:
+        raise ValueError("download was empty")
+except BaseException as error:
+    if created:
+        try:
+            os.unlink(destination)
+        except FileNotFoundError:
+            pass
+    print("bounded download failed (" + type(error).__name__ + ")", file=sys.stderr)
+    raise SystemExit(1)
+PY
+  [[ -s "$destination" ]] || fail "downloaded file is empty: $url"
+}
 
 SERVICE_ID="${SERVICE%.service}"
 INSTALL_DIR="/opt/$SERVICE_ID"
@@ -41,8 +115,21 @@ HEALTH_FILE="$DATA_DIR/agent-connected-version"
 
 exec 9>"/run/lock/lumora-agent-updater-${SERVICE_ID}.lock"
 flock -n 9 || fail "another update is already running"
-LATEST="$(curl --fail --silent --show-error --location --max-time 20 -H 'Accept: application/vnd.github+json' \
-  "https://api.github.com/repos/$REPO/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+TMP="$(mktemp -d /var/tmp/lumora-agent-update.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+download_limited "https://api.github.com/repos/$REPO/releases/latest" "$TMP/release.json" $((4 * 1024 * 1024)) 20 api.github.com
+LATEST="$(python3 - "$TMP/release.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    release = json.load(source)
+if release.get("draft") is not False or release.get("prerelease") is not False:
+    raise SystemExit("latest release is not explicitly published and stable")
+tag = release.get("tag_name")
+if not isinstance(tag, str):
+    raise SystemExit("release tag is missing")
+print(tag)
+PY
+)" || fail "could not verify latest stable release metadata"
 [[ "$LATEST" == "$VERSION" ]] || fail "only the current latest stable release can be installed"
 CURRENT="$($INSTALL_DIR/lumora-agent version 2>/dev/null || true)"
 CURRENT="${CURRENT#v}"
@@ -59,27 +146,74 @@ case "$(uname -m)" in
 esac
 ASSET="lumora-agent-$RID.tar.gz"
 BASE="https://github.com/$REPO/releases/download/$VERSION"
-TMP="$(mktemp -d /var/tmp/lumora-agent-update.XXXXXX)"
-trap 'rm -rf "$TMP"' EXIT
 mkdir "$TMP/payload"
-curl --fail --silent --show-error --location --max-time 120 -o "$TMP/$ASSET" "$BASE/$ASSET"
-curl --fail --silent --show-error --location --max-time 30 -o "$TMP/checksums.txt" "$BASE/checksums.txt"
-curl --fail --silent --show-error --location --max-time 30 -o "$TMP/$ASSET.attestation.jsonl" "$BASE/$ASSET.attestation.jsonl"
+download_limited "$BASE/$ASSET" "$TMP/$ASSET" $((512 * 1024 * 1024)) 120 github.com release-assets.githubusercontent.com objects.githubusercontent.com
+download_limited "$BASE/checksums.txt" "$TMP/checksums.txt" $((64 * 1024)) 30 github.com release-assets.githubusercontent.com objects.githubusercontent.com
+download_limited "$BASE/$ASSET.attestation.jsonl" "$TMP/$ASSET.attestation.jsonl" $((16 * 1024 * 1024)) 30 github.com release-assets.githubusercontent.com objects.githubusercontent.com
 awk -v asset="$ASSET" '$2 == asset { print $1 "  " $2; found=1 } END { exit !found }' "$TMP/checksums.txt" \
   | (cd "$TMP" && sha256sum --check --status -) || fail "release checksum verification failed"
-gh attestation verify "$TMP/$ASSET" --repo "$REPO" --bundle "$TMP/$ASSET.attestation.jsonl" \
+timeout 120s gh attestation verify "$TMP/$ASSET" --repo "$REPO" --bundle "$TMP/$ASSET.attestation.jsonl" \
   --signer-workflow "$SIGNER_WORKFLOW" --source-ref "refs/tags/$VERSION" >/dev/null \
   || fail "release provenance verification failed"
 
-tar -tzf "$TMP/$ASSET" | awk '
-  $0 == "./" { next }
-  $0 == "./lumora-agent" { binary=1; next }
-  $0 == "./lumora-agent-updater" { wrapper=1; next }
-  $0 == "./lumora-agent-updater-apply" { worker=1; next }
-  { exit 1 }
-  END { if (!binary || !wrapper || !worker) exit 1 }
-' || fail "release archive contains unexpected files"
-tar -xzf "$TMP/$ASSET" -C "$TMP/payload" ./lumora-agent
+python3 - "$TMP/$ASSET" "$TMP/payload/lumora-agent" <<'PY'
+import os
+import sys
+import tarfile
+
+archive_path, executable_path = sys.argv[1:]
+expected = {"./lumora-agent", "./lumora-agent-updater", "./lumora-agent-updater-apply"}
+seen = set()
+total_size = 0
+entry_count = 0
+max_total_size = 1024 * 1024 * 1024
+max_executable_size = 512 * 1024 * 1024
+max_entry_count = 20_000
+
+def fail(message):
+    raise SystemExit(message)
+
+def drain(source, size, destination=None):
+    remaining = size
+    while remaining:
+        chunk = source.read(min(65536, remaining))
+        if not chunk:
+            fail("release archive entry ended before its declared size")
+        if destination is not None:
+            destination.write(chunk)
+        remaining -= len(chunk)
+
+with tarfile.open(archive_path, mode="r|gz") as package:
+    for member in package:
+        entry_count += 1
+        if entry_count > max_entry_count:
+            fail("release archive contains too many entries")
+        if member.name == "./" and member.isdir():
+            continue
+        if member.name not in expected or not member.isfile() or member.name in seen:
+            fail("release archive contains an unexpected, linked, or duplicate entry")
+        if member.size < 0:
+            fail("release archive contains a negative entry size")
+        seen.add(member.name)
+        total_size += member.size
+        if total_size > max_total_size:
+            fail("release archive exceeds the expanded size limit")
+        if member.name == "./lumora-agent" and member.size > max_executable_size:
+            fail("agent executable exceeds the extracted size limit")
+        source = package.extractfile(member)
+        if source is None:
+            fail("release archive entry could not be read")
+        if member.name == "./lumora-agent":
+            with source, open(executable_path, "xb") as output:
+                drain(source, member.size, output)
+        else:
+            with source:
+                drain(source, member.size)
+
+if seen != expected:
+    fail("release archive is missing required files")
+os.chmod(executable_path, 0o755)
+PY
 [[ -f "$TMP/payload/lumora-agent" && ! -L "$TMP/payload/lumora-agent" ]] || fail "agent binary missing from archive"
 
 install -d -o root -g root -m 755 "/etc/systemd/system/$SERVICE.d"

@@ -9,6 +9,9 @@ Wants=network-online.target
 
 [Service]
 User=minecraft
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0027
 WorkingDirectory=/opt/lumora-gameserver/server
 ExecStart=/opt/lumora-gameserver/server/run.sh nogui
 Restart=on-failure

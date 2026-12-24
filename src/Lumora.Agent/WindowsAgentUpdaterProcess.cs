@@ -12,6 +12,14 @@ namespace Lumora.Agent;
 internal static class WindowsAgentUpdaterProcess
 {
     private const string ServiceName = "LumoraAgent";
+    private const long MaxReleaseMetadataBytes = 4L * 1024 * 1024;
+    private const long MaxWindowsArchiveBytes = 512L * 1024 * 1024;
+    private const long MaxChecksumsBytes = 64L * 1024;
+    private const long MaxAttestationBytes = 16L * 1024 * 1024;
+    private const long MaxAgentExecutableBytes = 256L * 1024 * 1024;
+    private const int MaxWindowsArchiveEntries = 20_000;
+    private static readonly TimeSpan MaxReleaseMetadataDuration = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan MaxAssetDownloadDuration = TimeSpan.FromMinutes(10);
     private static readonly Regex VersionTag = new("^v[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex Repository = new("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
@@ -63,23 +71,41 @@ internal static class WindowsAgentUpdaterProcess
         var version = args[0];
         var repository = args[1];
         var executable = Path.GetFullPath(args[2]);
-        var logPath = Path.Combine(DataRoot, $"update-{version}.log");
         Directory.CreateDirectory(DataRoot);
-        await using var log = new StreamWriter(new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.Read));
+        FileStream updateLock;
         try
         {
-            // Give SignalR time to return the accepted result before the service is stopped.
-            await Task.Delay(TimeSpan.FromSeconds(3));
-            await ApplyCoreAsync(version, repository, executable, log);
-            await log.WriteLineAsync($"Updated Lumora Agent to {version}.");
-            return 0;
+            updateLock = AcquireUpdateLock(Path.Combine(DataRoot, "update.lock"));
         }
-        catch (Exception e)
+        catch (IOException ex)
         {
-            await log.WriteLineAsync($"Update failed: {e.Message}");
+            var busyLog = Path.Combine(DataRoot, $"update-{version}-busy-{Guid.NewGuid():N}.log");
+            await File.WriteAllTextAsync(busyLog, $"Update was not started because another agent update holds the lock: {ex.Message}");
             return 1;
         }
+
+        await using (updateLock)
+        {
+            var logPath = Path.Combine(DataRoot, $"update-{version}.log");
+            await using var log = new StreamWriter(new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.Read));
+            try
+            {
+                // Give SignalR time to return the accepted result before the service is stopped.
+                await Task.Delay(TimeSpan.FromSeconds(3));
+                await ApplyCoreAsync(version, repository, executable, log);
+                await log.WriteLineAsync($"Updated Lumora Agent to {version}.");
+                return 0;
+            }
+            catch (Exception e)
+            {
+                await log.WriteLineAsync($"Update failed: {e.Message}");
+                return 1;
+            }
+        }
     }
+
+    internal static FileStream AcquireUpdateLock(string path) =>
+        new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
     [SupportedOSPlatform("windows")]
     private static async Task ApplyCoreAsync(string version, string repository, string executable, StreamWriter log)
@@ -97,10 +123,12 @@ internal static class WindowsAgentUpdaterProcess
         if (!Version.TryParse(currentVersion, out var installed) || !Version.TryParse(version[1..], out var requested) || requested <= installed)
             throw new InvalidOperationException("Update must target a newer stable agent version.");
 
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
+        // Each request has its own linked timeout below. The HttpClient-wide default would
+        // otherwise cut large assets off at three minutes before the ten-minute asset limit.
+        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("LumoraAgentUpdater/1.0");
         http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-        var release = await GetLatestReleaseAsync(http, repository);
+        var release = await GetLatestReleaseAsync(http, repository, CancellationToken.None);
         if (!string.Equals(release.Tag, version, StringComparison.Ordinal))
             throw new InvalidOperationException("Only the current latest stable release can be installed.");
 
@@ -117,9 +145,9 @@ internal static class WindowsAgentUpdaterProcess
 
         try
         {
-            await DownloadAsync(http, $"{baseUrl}/{asset}", archivePath);
-            await DownloadAsync(http, $"{baseUrl}/checksums.txt", checksumPath);
-            await DownloadAsync(http, $"{baseUrl}/{asset}.attestation.jsonl", bundlePath);
+            await DownloadAsync(http, $"{baseUrl}/{asset}", archivePath, MaxWindowsArchiveBytes, CancellationToken.None);
+            await DownloadAsync(http, $"{baseUrl}/checksums.txt", checksumPath, MaxChecksumsBytes, CancellationToken.None);
+            await DownloadAsync(http, $"{baseUrl}/{asset}.attestation.jsonl", bundlePath, MaxAttestationBytes, CancellationToken.None);
             await VerifyChecksumAsync(archivePath, checksumPath, asset);
             await VerifyAttestationAsync(archivePath, bundlePath, repository, version);
 
@@ -151,19 +179,38 @@ internal static class WindowsAgentUpdaterProcess
 
                 File.Delete(localBackupPath);
             }
-            catch
+            catch (Exception)
             {
                 if (serviceStopAttempted)
                 {
-                    await StopServiceIfRunningAsync();
-                    if (executableReplaced && File.Exists(localBackupPath))
+                    var rollbackCompleted = false;
+                    try
                     {
-                        var failedPath = executable + ".failed-" + Guid.NewGuid().ToString("N");
-                        File.Replace(localBackupPath, executable, failedPath, ignoreMetadataErrors: true);
-                        File.Delete(failedPath);
+                        await StopServiceIfRunningAsync();
+                        if (executableReplaced && File.Exists(localBackupPath))
+                        {
+                            var failedPath = executable + ".failed-" + Guid.NewGuid().ToString("N");
+                            File.Replace(localBackupPath, executable, failedPath, ignoreMetadataErrors: true);
+                            File.Delete(failedPath);
+                        }
+                        rollbackCompleted = true;
                     }
-                    await StartServiceAsync();
-                    await log.WriteLineAsync("The previous agent binary was restored and the service was restarted.");
+                    catch (Exception rollbackError)
+                    {
+                        await TryWriteLogAsync(log, $"Rollback failed: {rollbackError.Message}");
+                    }
+
+                    try
+                    {
+                        await StartServiceAsync();
+                        await TryWriteLogAsync(log, rollbackCompleted
+                            ? "The previous agent binary is active and the service was restarted."
+                            : "The service restart was attempted after rollback did not complete.");
+                    }
+                    catch (Exception restartError)
+                    {
+                        await TryWriteLogAsync(log, $"Service restart after update failure failed: {restartError.Message}");
+                    }
                 }
                 throw;
             }
@@ -176,12 +223,30 @@ internal static class WindowsAgentUpdaterProcess
         }
     }
 
-    private static async Task<(string Tag, HashSet<string> Assets)> GetLatestReleaseAsync(HttpClient http, string repository)
+    private static async Task TryWriteLogAsync(StreamWriter log, string message)
     {
-        using var response = await http.GetAsync($"https://api.github.com/repos/{repository}/releases/latest");
+        try { await log.WriteLineAsync(message); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    private static async Task<(string Tag, HashSet<string> Assets)> GetLatestReleaseAsync(HttpClient http, string repository, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(MaxReleaseMetadataDuration);
+        using var response = await http.GetAsync($"https://api.github.com/repos/{repository}/releases/latest", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (!IsApiOrigin(response.RequestMessage?.RequestUri))
+            throw new InvalidOperationException("GitHub release metadata redirected outside api.github.com.");
         response.EnsureSuccessStatusCode();
-        using var json = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+        using var json = await SiteClient.ReadJsonLimitedAsync<JsonDocument>(response.Content, MaxReleaseMetadataBytes, timeout.Token)
+            ?? throw new InvalidOperationException("GitHub returned an empty release response.");
         var root = json.RootElement;
+        if (!root.TryGetProperty("draft", out var draft) || draft.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || draft.GetBoolean()
+            || !root.TryGetProperty("prerelease", out var prerelease) || prerelease.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || prerelease.GetBoolean())
+            throw new InvalidOperationException("Only a published, stable GitHub release can update the Windows agent.");
         var tag = root.GetProperty("tag_name").GetString() ?? "";
         if (!IsValidVersion(tag))
             throw new InvalidOperationException("Latest GitHub release is not a stable version tag.");
@@ -193,13 +258,60 @@ internal static class WindowsAgentUpdaterProcess
         return (tag, assets);
     }
 
-    private static async Task DownloadAsync(HttpClient http, string url, string destination)
+    private static async Task DownloadAsync(HttpClient http, string url, string destination, long maxBytes, CancellationToken ct)
     {
-        using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
-        response.EnsureSuccessStatusCode();
-        await using var source = await response.Content.ReadAsStreamAsync();
-        await using var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous);
-        await source.CopyToAsync(target);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(MaxAssetDownloadDuration);
+        try
+        {
+            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            if (!IsReleaseAssetOrigin(response.RequestMessage?.RequestUri))
+                throw new InvalidOperationException("GitHub release asset redirected to an untrusted host.");
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength is { } contentLength && contentLength > maxBytes)
+                throw new InvalidOperationException($"Release asset exceeds the allowed size of {maxBytes} bytes.");
+            await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
+            await using var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous);
+            await CopyLimitedAsync(source, target, maxBytes, timeout.Token);
+        }
+        catch (HttpRequestException)
+        {
+            throw new InvalidOperationException("GitHub release asset download failed.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("GitHub release asset download timed out.");
+        }
+    }
+
+    internal static bool IsApiOrigin(Uri? uri) => uri is not null
+        && uri.Scheme == Uri.UriSchemeHttps
+        && uri.Port == 443
+        && string.IsNullOrEmpty(uri.UserInfo)
+        && uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsReleaseAssetOrigin(Uri? uri) => uri is not null
+        && uri.Scheme == Uri.UriSchemeHttps
+        && uri.Port == 443
+        && string.IsNullOrEmpty(uri.UserInfo)
+        && (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.Equals("release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.Equals("objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase));
+
+    internal static async Task CopyLimitedAsync(Stream source, Stream target, long maxBytes, CancellationToken ct)
+    {
+        if (maxBytes < 0)
+            throw new ArgumentOutOfRangeException(nameof(maxBytes));
+        var buffer = new byte[81920];
+        long copied = 0;
+        int read;
+        while ((read = await source.ReadAsync(buffer, ct)) > 0)
+        {
+            if (read > maxBytes - copied)
+                throw new InvalidOperationException($"Release asset exceeds the allowed size of {maxBytes} bytes.");
+            await target.WriteAsync(buffer.AsMemory(0, read), ct);
+            copied += read;
+        }
     }
 
     private static async Task VerifyChecksumAsync(string archivePath, string checksumPath, string asset)
@@ -244,12 +356,14 @@ internal static class WindowsAgentUpdaterProcess
     {
         await using var file = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var archive = new ZipArchive(file, ZipArchiveMode.Read);
+        if (archive.Entries.Count > MaxWindowsArchiveEntries)
+            throw new InvalidOperationException("Windows release archive contains too many entries.");
         var executableEntries = archive.Entries.Where(entry => string.Equals(entry.FullName, "lumora-agent.exe", StringComparison.OrdinalIgnoreCase)).ToArray();
-        if (executableEntries.Length != 1 || executableEntries[0].Length <= 0)
+        if (executableEntries.Length != 1 || executableEntries[0].Length <= 0 || executableEntries[0].Length > MaxAgentExecutableBytes)
             throw new InvalidOperationException("Windows release archive must contain one lumora-agent.exe.");
         await using var entry = executableEntries[0].Open();
         await using var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous);
-        await entry.CopyToAsync(output);
+        await CopyLimitedAsync(entry, output, MaxAgentExecutableBytes, CancellationToken.None);
     }
 
     private static async Task<string> ReadVersionAsync(string executable)

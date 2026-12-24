@@ -1,8 +1,11 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using Lumora.Contracts;
 using Lumora.Shared.Sync;
@@ -13,11 +16,55 @@ namespace Lumora.Agent;
 public sealed record InstallMarker(Guid BuildId, int Revision, string MinecraftVersion, LoaderType Loader, string? LoaderVersion, int JavaMajorVersion, string YggdrasilUrl);
 
 /// <summary>Installs Java, the server core (NeoForge or vanilla), authlib-injector and the build files.</summary>
-public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
+public sealed partial class Installer(AgentPaths paths, SiteClient site, ILogger logger)
 {
     private static readonly SemaphoreSlim JavaLock = new(1, 1);
+    private const long MaxJavaArchiveExpandedBytes = 1024L * 1024 * 1024;
+    private const int MaxJavaArchiveEntries = 100_000;
 
     public static string MarkerPath(string serverDir) => Path.Combine(serverDir, ".lumora", "install.json");
+
+    internal static async Task WriteMarkerAsync(string serverDir, InstallMarker marker, CancellationToken ct)
+    {
+        var metadataDir = Path.Combine(serverDir, ".lumora");
+        EnsureNoReparsePointAncestors(metadataDir);
+        var metadataAttributes = File.GetAttributes(metadataDir);
+        if ((metadataAttributes & FileAttributes.Directory) == 0)
+            throw new AgentException("Каталог метаданных сервера должен быть обычным каталогом агента.");
+
+        var markerPath = MarkerPath(serverDir);
+        var tempPath = markerPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                4096, FileOptions.Asynchronous | FileOptions.WriteThrough))
+            {
+                await JsonSerializer.SerializeAsync(stream, marker, cancellationToken: ct);
+                await stream.FlushAsync(ct);
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, markerPath, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(tempPath); }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static void EnsureNoReparsePointAncestors(string path)
+    {
+        for (DirectoryInfo? current = new(Path.GetFullPath(path)); current is not null; current = current.Parent)
+        {
+            var attributes = File.GetAttributes(current.FullName);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new AgentException("Путь метаданных сервера не должен содержать ссылок или junction-каталогов.");
+        }
+    }
 
     public static InstallMarker? ReadMarker(string serverDir)
     {
@@ -66,14 +113,15 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
         progress("authlib-injector", 45);
         var injector = Path.Combine(dir, "authlib-injector.jar");
         if (!File.Exists(injector) || await SiteClient.HashAsync(injector, HashAlgorithmName.SHA256, ct) != manifest.AuthlibInjector.Sha256)
-            await site.DownloadAsync(manifest.AuthlibInjector.Url, injector, manifest.AuthlibInjector.Sha256, HashAlgorithmName.SHA256, ct);
+            await site.DownloadAsync(manifest.AuthlibInjector.Url, injector, manifest.AuthlibInjector.Sha256, HashAlgorithmName.SHA256, ct,
+                maxBytes: 32L * 1024 * 1024);
 
         progress("Файлы сборки", 50);
         await SyncFilesAsync(dir, manifest, progress, log, ct);
 
         var marker = new InstallMarker(manifest.BuildId, manifest.Revision, manifest.MinecraftVersion, manifest.Loader,
             manifest.LoaderVersion, manifest.JavaMajorVersion, manifest.YggdrasilUrl);
-        await File.WriteAllTextAsync(MarkerPath(dir), JsonSerializer.Serialize(marker), ct);
+        await WriteMarkerAsync(dir, marker, ct);
         progress("Готово", 100);
         log($"Установлена сборка «{manifest.BuildName}» r{manifest.Revision} ({manifest.MinecraftVersion}, {manifest.Loader} {manifest.LoaderVersion}).");
         return marker;
@@ -91,6 +139,11 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
     public string JavaExecutable(int major)
     {
         var home = Path.Combine(paths.Java, major.ToString());
+        return FindJavaExecutable(home);
+    }
+
+    private static string FindJavaExecutable(string home)
+    {
         var exe = OperatingSystem.IsWindows() ? "java.exe" : "java";
         if (!Directory.Exists(home))
             return "";
@@ -110,8 +163,10 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
         try
         {
             var existing = JavaExecutable(major);
-            if (existing.Length > 0)
+            if (existing.Length > 0 && await JavaRuntimeStartsAsync(existing, major, ct))
                 return existing;
+            if (existing.Length > 0)
+                log($"Установленная Java {major} не запускается; загружаю runtime заново…");
 
             var os = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "mac" : "linux";
             var arch = RuntimeInformation.OSArchitecture switch
@@ -123,33 +178,89 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
             log($"Скачиваю Java {major} (Eclipse Temurin JRE, {os}/{arch})…");
             var json = await site.GetStringAsync(
                 $"https://api.adoptium.net/v3/assets/latest/{major}/hotspot?architecture={arch}&image_type=jre&os={os}&vendor=eclipse", ct);
-            using var doc = JsonDocument.Parse(json);
-            var package = doc.RootElement.EnumerateArray().First().GetProperty("binary").GetProperty("package");
-            var link = package.GetProperty("link").GetString()!;
-            var checksum = package.GetProperty("checksum").GetString()!;
-            var archive = Path.Combine(paths.Cache, package.GetProperty("name").GetString()!);
-            await site.DownloadAsync(link, archive, checksum, HashAlgorithmName.SHA256, ct);
+            var package = ParseJavaPackageMetadata(json, major, os, arch);
+            var archive = Path.Combine(paths.Cache, package.Name);
+            await site.DownloadAsync(package.Link, archive, package.Checksum, HashAlgorithmName.SHA256, ct,
+                maxBytes: 256L * 1024 * 1024);
 
             var home = Path.Combine(paths.Java, major.ToString());
             var tmp = home + ".tmp";
-            if (Directory.Exists(tmp))
-                Directory.Delete(tmp, true);
-            Directory.CreateDirectory(tmp);
-            if (archive.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                ZipFile.ExtractToDirectory(archive, tmp);
-            else
+            try
             {
-                await using var file = File.OpenRead(archive);
-                await using var gz = new GZipStream(file, CompressionMode.Decompress);
-                await TarFile.ExtractToDirectoryAsync(gz, tmp, overwriteFiles: true, ct);
+                if (Directory.Exists(tmp))
+                    Directory.Delete(tmp, true);
+                Directory.CreateDirectory(tmp);
+
+                if (archive.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    ValidateZipArchive(archive);
+                    ZipFile.ExtractToDirectory(archive, tmp);
+                }
+                else
+                {
+                    ValidateTarGzipArchive(archive, ct);
+                    await using var file = File.OpenRead(archive);
+                    await using var gz = new GZipStream(file, CompressionMode.Decompress);
+                    await TarFile.ExtractToDirectoryAsync(gz, tmp, overwriteFiles: true, ct);
+                }
+
+                var candidate = FindJavaExecutable(tmp);
+                if (candidate.Length == 0 || !await JavaRuntimeStartsAsync(candidate, major, ct))
+                    throw new AgentException($"Скачанная Java распаковалась, но не проходит проверку `java -version` для требуемой версии {major}; текущая копия не заменена.");
+
+                string? previous = null;
+                if (Directory.Exists(home))
+                {
+                    previous = home + ".previous-" + Guid.NewGuid().ToString("N");
+                    Directory.Move(home, previous);
+                }
+
+                try
+                {
+                    Directory.Move(tmp, home);
+                }
+                catch
+                {
+                    if (Directory.Exists(home))
+                        Directory.Delete(home, true);
+                    if (previous is not null && Directory.Exists(previous))
+                        Directory.Move(previous, home);
+                    throw;
+                }
+
+                if (previous is not null)
+                {
+                    try { Directory.Delete(previous, true); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        logger.LogWarning(ex, "Could not remove previous Java {Major} runtime at {Path}", major, previous);
+                    }
+                }
             }
-            if (Directory.Exists(home))
-                Directory.Delete(home, true);
-            Directory.Move(tmp, home);
-            File.Delete(archive);
+            finally
+            {
+                if (Directory.Exists(tmp))
+                {
+                    try { Directory.Delete(tmp, true); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        logger.LogWarning(ex, "Could not remove temporary Java {Major} runtime at {Path}", major, tmp);
+                    }
+                }
+
+                if (File.Exists(archive))
+                {
+                    try { File.Delete(archive); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        logger.LogWarning(ex, "Could not remove downloaded Java {Major} archive at {Path}", major, archive);
+                    }
+                }
+            }
+
             var exe = JavaExecutable(major);
             if (exe.Length == 0)
-                throw new AgentException("В архиве Java не нашлось bin/java.");
+                throw new AgentException("В архиве Java не нашлось bin/java после установки.");
             log($"Java {major} установлена.");
             return exe;
         }
@@ -159,22 +270,316 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
         }
     }
 
+    internal static async Task<bool> JavaRuntimeStartsAsync(string executable, int expectedMajor, CancellationToken ct)
+    {
+        var startInfo = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        startInfo.ArgumentList.Add("-version");
+
+        using var process = new Process { StartInfo = startInfo };
+        var output = new StringBuilder();
+        var outputLock = new object();
+        void CaptureVersionLine(object? _, DataReceivedEventArgs args)
+        {
+            if (args.Data is null)
+                return;
+            lock (outputLock)
+            {
+                if (output.Length >= 1024)
+                    return;
+                output.Append(args.Data.AsSpan(0, Math.Min(args.Data.Length, 1024 - output.Length))).AppendLine();
+            }
+        }
+        process.OutputDataReceived += CaptureVersionLine;
+        process.ErrorDataReceived += CaptureVersionLine;
+        try
+        {
+            if (!process.Start())
+                return false;
+
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+                // WaitForExitAsync can complete before the redirected output callbacks have drained.
+                process.WaitForExit();
+            }
+            catch (OperationCanceledException)
+            {
+                try
+                {
+                    if (!process.HasExited)
+                        process.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException) { }
+                catch (Win32Exception) { }
+
+                try { await process.WaitForExitAsync(CancellationToken.None); }
+                catch (InvalidOperationException) { }
+
+                if (ct.IsCancellationRequested)
+                    throw;
+                return false;
+            }
+
+            if (process.ExitCode != 0)
+                return false;
+            lock (outputLock)
+                return ReportsJavaMajor(output.ToString(), expectedMajor);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            try
+            {
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException) { }
+            catch (Win32Exception) { }
+            throw;
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static bool ReportsJavaMajor(string output, int expectedMajor)
+    {
+        var match = JavaVersionRegex().Match(output);
+        if (!match.Success)
+            return false;
+        var parts = match.Groups["version"].Value.Split('.');
+        if (!int.TryParse(parts[0], out var major))
+            return false;
+        if (major == 1 && parts.Length > 1 && int.TryParse(parts[1], out var legacyMajor))
+            major = legacyMajor;
+        return major == expectedMajor;
+    }
+
+    internal static void ValidateJavaPackage(string link, string packageName, string checksum, int major, string os, string arch)
+    {
+        if (!Uri.TryCreate(link, UriKind.Absolute, out var uri)
+            || uri.Scheme != Uri.UriSchemeHttps
+            || !uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+            || uri.Port != 443
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Query)
+            || !string.IsNullOrEmpty(uri.Fragment)
+            || !uri.AbsolutePath.StartsWith($"/adoptium/temurin{major}-binaries/releases/download/", StringComparison.OrdinalIgnoreCase))
+            throw new AgentException("Источник Java runtime должен быть HTTPS-релизом Eclipse Temurin на github.com.");
+
+        if (string.IsNullOrWhiteSpace(packageName)
+            || packageName is "." or ".."
+            || packageName.Contains('/')
+            || packageName.Contains('\\')
+            || packageName != Path.GetFileName(packageName)
+            || packageName.Any(ch => !(char.IsAsciiLetterOrDigit(ch) || ch is '.' or '_' or '-' or '+'))
+            || !(packageName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                || packageName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase)))
+            throw new AgentException("Имя Java runtime в каталоге загрузок некорректно.");
+
+        var assetName = Uri.UnescapeDataString(uri.AbsolutePath[(uri.AbsolutePath.LastIndexOf('/') + 1)..]);
+        if (!assetName.Equals(packageName, StringComparison.Ordinal))
+            throw new AgentException("Имя архива Java не совпадает с именем из HTTPS-ссылки.");
+
+        if (checksum.Length != 64 || !checksum.All(Uri.IsHexDigit))
+            throw new AgentException("Adoptium вернул некорректную SHA-256 сумму Java runtime.");
+
+        var expectedPackageMarker = $"OpenJDK{major}U-jre_{arch}_{os}_hotspot_";
+        var expectedArchiveExtension = os.Equals("windows", StringComparison.OrdinalIgnoreCase) ? ".zip" : ".tar.gz";
+        if (!packageName.StartsWith(expectedPackageMarker, StringComparison.OrdinalIgnoreCase)
+            || !packageName.EndsWith(expectedArchiveExtension, StringComparison.OrdinalIgnoreCase))
+            throw new AgentException($"Adoptium вернул Java runtime не для целевой платформы {os}/{arch}.");
+    }
+
+    internal sealed record JavaPackageMetadata(string Link, string Name, string Checksum);
+
+    internal sealed class ArchivePayloadBudget(long maxBytes, int maxEntries)
+    {
+        private long _totalBytes;
+        private int _entries;
+
+        internal void Add(long length)
+        {
+            if (length < 0 || ++_entries > maxEntries || length > maxBytes - _totalBytes)
+                throw new AgentException("Архив Java превышает безопасный лимит распакованных данных или количества файлов.");
+            _totalBytes += length;
+        }
+    }
+
+    private static void ValidateZipArchive(string path)
+    {
+        using var archive = ZipFile.OpenRead(path);
+        var budget = new ArchivePayloadBudget(MaxJavaArchiveExpandedBytes, MaxJavaArchiveEntries);
+        foreach (var entry in archive.Entries)
+        {
+            ValidateArchiveEntryPath(entry.FullName);
+            budget.Add(entry.Length);
+        }
+    }
+
+    private static void ValidateTarGzipArchive(string path, CancellationToken ct)
+    {
+        using var file = File.OpenRead(path);
+        using var gzip = new GZipStream(file, CompressionMode.Decompress);
+        using var reader = new TarReader(gzip);
+        var budget = new ArchivePayloadBudget(MaxJavaArchiveExpandedBytes, MaxJavaArchiveEntries);
+        while (reader.GetNextEntry(copyData: false) is { } entry)
+        {
+            ct.ThrowIfCancellationRequested();
+            ValidateTarEntry(entry);
+            budget.Add(entry.Length);
+        }
+    }
+
+    private static void ValidateTarEntry(TarEntry entry)
+    {
+        ValidateArchiveEntryPath(entry.Name);
+        switch (entry.EntryType)
+        {
+            case TarEntryType.RegularFile:
+            case TarEntryType.V7RegularFile:
+            case TarEntryType.ContiguousFile:
+            case TarEntryType.Directory:
+                return;
+            case TarEntryType.SymbolicLink:
+                ValidateArchiveLinkTarget(entry.Name, entry.LinkName, symbolicLink: true);
+                return;
+            case TarEntryType.HardLink:
+                ValidateArchiveLinkTarget(entry.Name, entry.LinkName, symbolicLink: false);
+                return;
+            default:
+                throw new AgentException("Архив Java содержит неподдерживаемый специальный tar-объект.");
+        }
+    }
+
+    internal static void ValidateArchiveLinkTarget(string entryPath, string? linkTarget, bool symbolicLink)
+    {
+        ValidateArchiveEntryPath(entryPath);
+        if (string.IsNullOrWhiteSpace(linkTarget)
+            || linkTarget.StartsWith('/')
+            || linkTarget.StartsWith('\\')
+            || Path.IsPathRooted(linkTarget)
+            || linkTarget.Contains(':'))
+            throw new AgentException("Архив Java содержит абсолютную или некорректную цель ссылки.");
+
+        var segments = new List<string>();
+        if (symbolicLink)
+        {
+            var entrySegments = entryPath.Replace('\\', '/').Split('/');
+            segments.AddRange(entrySegments.Take(Math.Max(0, entrySegments.Length - 1))
+                .Where(segment => segment.Length > 0 && segment != "."));
+        }
+
+        foreach (var segment in linkTarget.Replace('\\', '/').Split('/'))
+        {
+            if (segment.Length == 0 || segment == ".")
+                continue;
+            if (segment == "..")
+            {
+                if (segments.Count == 0)
+                    throw new AgentException("Архив Java содержит ссылку за пределы каталога установки.");
+                segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+            segments.Add(segment);
+        }
+    }
+
+    internal static void ValidateArchiveEntryPath(string entryPath)
+    {
+        if (string.IsNullOrWhiteSpace(entryPath)
+            || entryPath.StartsWith('/')
+            || entryPath.StartsWith('\\')
+            || Path.IsPathRooted(entryPath)
+            || entryPath.Contains(':'))
+            throw new AgentException("Архив Java содержит абсолютный или некорректный путь.");
+
+        var segments = entryPath.Replace('\\', '/').Split('/');
+        if (segments.Any(segment => segment == ".."))
+            throw new AgentException("Архив Java пытается записать файл за пределами каталога установки.");
+    }
+
+    internal static JavaPackageMetadata ParseJavaPackageMetadata(string json, int major, string os, string arch)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var assets = document.RootElement;
+            if (assets.ValueKind != JsonValueKind.Array || assets.GetArrayLength() == 0)
+                throw new AgentException("Adoptium не вернул доступный пакет Java runtime.");
+
+            var asset = assets[0];
+            if (!TryProperty(asset, "binary", out var binary)
+                || !TryProperty(binary, "package", out var package)
+                || !TryStringProperty(package, "link", out var link)
+                || !TryStringProperty(package, "name", out var name)
+                || !TryStringProperty(package, "checksum", out var checksum))
+                throw new AgentException("Adoptium вернул неполные метаданные Java runtime.");
+
+            ValidateJavaPackage(link, name, checksum, major, os, arch);
+            return new JavaPackageMetadata(link, name, checksum);
+        }
+        catch (JsonException ex)
+        {
+            throw new AgentException($"Adoptium вернул некорректный JSON Java runtime: {ex.Message}");
+        }
+    }
+
+    private static bool TryProperty(JsonElement element, string name, out JsonElement value)
+    {
+        if (element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out value))
+            return true;
+        value = default;
+        return false;
+    }
+
+    private static bool TryStringProperty(JsonElement element, string name, out string value)
+    {
+        if (TryProperty(element, name, out var property) && property.ValueKind == JsonValueKind.String
+            && property.GetString() is { Length: > 0 } text)
+        {
+            value = text;
+            return true;
+        }
+        value = string.Empty;
+        return false;
+    }
+
+    [GeneratedRegex("""(?im)^\s*(?:openjdk|java)\s+(?:version\s+)?"?(?<version>\d+(?:\.\d+)?)"?""", RegexOptions.CultureInvariant)]
+    private static partial Regex JavaVersionRegex();
+
     // ---------------- Server core ----------------
 
     private async Task InstallNeoForgeAsync(string dir, string java, string version, Action<string> log, CancellationToken ct)
     {
+        if (!IsValidNeoForgeVersion(version))
+            throw new AgentException("Указана некорректная версия NeoForge.");
         var url = $"https://maven.neoforged.net/releases/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar";
         var installer = Path.Combine(paths.Cache, $"neoforge-{version}-installer.jar");
-        string? sha1 = null;
+        string checksumText;
         try
         {
-            sha1 = (await site.GetStringAsync(url + ".sha1", ct)).Trim().Split(' ')[0];
+            checksumText = await site.GetStringAsync(url + ".sha1", ct, maxBytes: 256);
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException ex)
         {
-            logger.LogWarning("No .sha1 next to the NeoForge installer {Url}", url);
+            throw new AgentException($"Не удалось получить контрольную сумму установщика NeoForge: {ex.Message}");
         }
-        await site.DownloadAsync(url, installer, sha1, HashAlgorithmName.SHA1, ct);
+        var sha1 = checksumText.Trim().Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        if (sha1 is not { Length: 40 } || !sha1.All(Uri.IsHexDigit))
+            throw new AgentException("NeoForge вернул некорректную SHA-1 сумму установщика.");
+        await site.DownloadAsync(url, installer, sha1, HashAlgorithmName.SHA1, ct,
+            maxBytes: 128L * 1024 * 1024);
         log($"Запускаю установщик NeoForge {version}…");
         var errorLines = new List<string>();
         var diagnosticOutputLines = new List<string>();
@@ -279,16 +684,45 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
 
     private async Task InstallVanillaAsync(string dir, string version, CancellationToken ct)
     {
-        using var manifest = JsonDocument.Parse(await site.GetStringAsync("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", ct));
-        var entry = manifest.RootElement.GetProperty("versions").EnumerateArray()
-            .FirstOrDefault(v => v.GetProperty("id").GetString() == version);
+        using var manifest = ParseMojangJson(await site.GetStringAsync("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", ct));
+        if (!TryProperty(manifest.RootElement, "versions", out var versions) || versions.ValueKind != JsonValueKind.Array)
+            throw new AgentException("Mojang вернул некорректный список версий Minecraft.");
+        var entry = versions.EnumerateArray().FirstOrDefault(v =>
+            TryStringProperty(v, "id", out var id) && id.Equals(version, StringComparison.Ordinal));
         if (entry.ValueKind == JsonValueKind.Undefined)
             throw new AgentException($"Mojang не знает версию {version}.");
-        using var versionJson = JsonDocument.Parse(await site.GetStringAsync(entry.GetProperty("url").GetString()!, ct));
-        var server = versionJson.RootElement.GetProperty("downloads").GetProperty("server");
-        await site.DownloadAsync(server.GetProperty("url").GetString()!, Path.Combine(dir, "server.jar"),
-            server.GetProperty("sha1").GetString(), HashAlgorithmName.SHA1, ct);
+        if (!TryStringProperty(entry, "url", out var versionUrl) || !IsMojangHttpsUrl(versionUrl))
+            throw new AgentException("Mojang вернул недопустимый адрес version metadata.");
+        using var versionJson = ParseMojangJson(await site.GetStringAsync(versionUrl, ct));
+        if (!TryProperty(versionJson.RootElement, "downloads", out var downloads)
+            || !TryProperty(downloads, "server", out var server)
+            || !TryStringProperty(server, "url", out var serverUrl)
+            || !IsMojangHttpsUrl(serverUrl)
+            || !TryStringProperty(server, "sha1", out var sha1)
+            || sha1.Length != 40 || !sha1.All(Uri.IsHexDigit)
+            || !TryProperty(server, "size", out var sizeValue)
+            || sizeValue.ValueKind != JsonValueKind.Number || !sizeValue.TryGetInt64(out var serverSize) || serverSize < 0)
+            throw new AgentException("Mojang вернул неполные или некорректные данные vanilla server.jar.");
+
+        await site.DownloadAsync(serverUrl, Path.Combine(dir, "server.jar"), sha1, HashAlgorithmName.SHA1, ct, maxBytes: serverSize);
     }
+
+    private static JsonDocument ParseMojangJson(string json)
+    {
+        try { return JsonDocument.Parse(json); }
+        catch (JsonException ex) { throw new AgentException($"Mojang вернул некорректный JSON Minecraft: {ex.Message}"); }
+    }
+
+    internal static bool IsMojangHttpsUrl(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri)
+        && uri.Scheme == Uri.UriSchemeHttps
+        && uri.Port == 443
+        && string.IsNullOrEmpty(uri.UserInfo)
+        && (uri.Host.Equals("mojang.com", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.EndsWith(".mojang.com", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool IsValidNeoForgeVersion(string version) =>
+        Regex.IsMatch(version, @"^\d+(?:\.\d+){2,3}(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?$", RegexOptions.CultureInvariant);
 
     // ---------------- Build files ----------------
 
@@ -313,7 +747,7 @@ public sealed class Installer(AgentPaths paths, SiteClient site, ILogger logger)
             var file = plan.Downloads[i];
             var full = PathGuard.Resolve(dir, file.Path) ?? throw new AgentException($"Недопустимый путь в сборке: {file.Path}");
             progress($"Файлы сборки: {i + 1} из {plan.Downloads.Count}", 50 + 45 * (i + 1) / Math.Max(1, plan.Downloads.Count));
-            await site.DownloadAsync(file.Url, full, file.Sha1, HashAlgorithmName.SHA1, ct);
+            await site.DownloadAsync(file.Url, full, file.Sha1, HashAlgorithmName.SHA1, ct, maxBytes: file.Size);
             index.Forget(file.Path);
         }
         if (plan.Downloads.Count > 0 || plan.Deletions.Count > 0)

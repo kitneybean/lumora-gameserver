@@ -164,6 +164,8 @@ internal static class PathGuard
         if (rel.Contains('\0') || rel.Split('/').Any(p => p is ".." || p.StartsWith(".lumora", StringComparison.OrdinalIgnoreCase)))
             return null;
         var rootFull = Path.GetFullPath(root);
+        if (HasReparsePointInAncestors(rootFull))
+            return null;
         var full = Path.GetFullPath(Path.Combine(rootFull, rel));
         var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar) ? rootFull : rootFull + Path.DirectorySeparatorChar;
         if (full != rootFull && !full.StartsWith(rootWithSep, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
@@ -174,11 +176,29 @@ internal static class PathGuard
         foreach (var part in rel.Split('/', StringSplitOptions.RemoveEmptyEntries))
         {
             current = Path.Combine(current, part);
-            FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
-            if (info.Exists && info.LinkTarget is not null)
+            if (HasReparsePoint(current))
                 return null;
         }
         return full;
+    }
+
+    private static bool HasReparsePointInAncestors(string path)
+    {
+        var current = new DirectoryInfo(path);
+        while (current is not null)
+        {
+            if (HasReparsePoint(current.FullName))
+                return true;
+            current = current.Parent;
+        }
+        return false;
+    }
+
+    private static bool HasReparsePoint(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
     }
 
     public static bool IsEditable(string path) => EditableExtensions.Contains(Path.GetExtension(path));

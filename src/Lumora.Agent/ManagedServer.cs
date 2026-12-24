@@ -18,6 +18,7 @@ public sealed class ManagedServer : IAsyncDisposable
 {
     private const int ConsoleCapacity = 2000;
     private const long TestDirectoryLimitMb = TestServerLimits.DiskLimitMb;
+    private const int TestDirectoryEntryLimit = 100_000;
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(90);
     private static readonly SemaphoreSlim TestInstallLock = new(1, 1);
 
@@ -110,7 +111,7 @@ public sealed class ManagedServer : IAsyncDisposable
             {
                 try
                 {
-                    if (TryDirectorySizeMb(Dir, out var sizeMb))
+                    if (TryDirectorySizeMb(Dir, out var sizeMb, Config.IsTestInstance ? TestDirectoryEntryLimit : null))
                     {
                         _diskMb = sizeMb;
                         if (Config.IsTestInstance && IsRunning)
@@ -326,35 +327,64 @@ public sealed class ManagedServer : IAsyncDisposable
 
     public bool EnforceTestLease()
     {
-        if (!Config.IsTestInstance || Config.TestExpiresAt is not { } expiresAt
-            || DateTimeOffset.UtcNow < expiresAt)
+        var config = Config;
+        if (!config.IsTestInstance)
+            return false;
+        var expiresAt = config.TestExpiresAt;
+        if (expiresAt is { } deadline && DateTimeOffset.UtcNow < deadline)
             return false;
 
         if (!IsRunning || Interlocked.CompareExchange(ref _testLeaseStopQueued, 1, 0) != 0)
             return true;
 
+        Note(expiresAt is { } expired
+            ? $"Срок аренды тестового сервера истёк {expired.ToLocalTime():dd.MM.yyyy HH:mm}; останавливаю его."
+            : "У тестового сервера не задан срок аренды; останавливаю его до обновления конфигурации.");
         var result = Stop(Guid.NewGuid());
         if (!result.Ok)
         {
             Interlocked.Exchange(ref _testLeaseStopQueued, 0);
-            _logger.LogWarning("Could not stop expired test server {ServerId}: {Reason}", Id, result.Error);
+            _logger.LogWarning("Could not stop test server {ServerId} with an expired or missing lease: {Reason}", Id, result.Error);
         }
         else
-            _logger.LogInformation("Stopping test server {ServerId} because its lease expired at {ExpiresAt}", Id, expiresAt);
+            _logger.LogInformation("Stopping test server {ServerId} because its lease is expired or missing ({ExpiresAt})", Id, expiresAt);
         return true;
     }
 
     public bool EnforceTestIdleTimeout(DateTimeOffset now)
     {
-        if (!Config.IsTestInstance || !IsRunning || _testIdleSince is not { } idleSince
-            || now - idleSince < TimeSpan.FromMinutes(TestServerLimits.IdleStopMinutes))
+        if (!Config.IsTestInstance || !IsRunning)
             return false;
 
-        if (Interlocked.CompareExchange(ref _testIdleStopQueued, 1, 0) != 0)
-            return true;
+        DateTimeOffset idleSince;
+        lock (_players)
+        {
+            if (!IdleTimeoutElapsed(_players.Count, _testIdleSince, now))
+                return false;
+            if (Interlocked.CompareExchange(ref _testIdleStopQueued, 1, 0) != 0)
+                return true;
+            idleSince = _testIdleSince!.Value;
+        }
 
         Note($"Тестовый сервер простаивал {TestServerLimits.IdleStopMinutes} минут без игроков; штатно останавливаю, мир и файлы сохраняются.");
-        var result = Stop(Guid.NewGuid());
+        var result = Run("Остановка простаивающего тестового сервера", async ct =>
+        {
+            lock (_players)
+            {
+                if (_testIdleSince != idleSince
+                    || !IdleTimeoutElapsed(_players.Count, _testIdleSince, DateTimeOffset.UtcNow))
+                {
+                    Interlocked.Exchange(ref _testIdleStopQueued, 0);
+                    return;
+                }
+            }
+            try { await StopCoreAsync(ct); }
+            finally
+            {
+                if (IsRunning)
+                    Interlocked.Exchange(ref _testIdleStopQueued, 0);
+            }
+        }, Guid.NewGuid());
         if (!result.Ok)
         {
             Interlocked.Exchange(ref _testIdleStopQueued, 0);
@@ -365,10 +395,18 @@ public sealed class ManagedServer : IAsyncDisposable
         return true;
     }
 
+    internal static bool IdleTimeoutElapsed(int playerCount, DateTimeOffset? idleSince, DateTimeOffset now) =>
+        playerCount == 0 && idleSince is { } since
+        && now - since >= TimeSpan.FromMinutes(TestServerLimits.IdleStopMinutes);
+
     private AgentResult TestLeaseResult(Guid? operationId)
     {
-        if (Config.IsTestInstance && Config.TestExpiresAt is { } expiresAt && DateTimeOffset.UtcNow >= expiresAt)
-            return AgentResult.Fail($"Срок тестового сервера истёк {expiresAt.ToLocalTime():dd.MM.yyyy HH:mm}. Продлите его в панели перед запуском или установкой.") with { OperationId = operationId };
+        var config = Config;
+        var expiresAt = config.TestExpiresAt;
+        if (config.IsTestInstance && expiresAt is null)
+            return AgentResult.Fail("Для тестового сервера не задан срок аренды. Обновите конфигурацию через панель перед запуском или установкой.") with { OperationId = operationId };
+        if (config.IsTestInstance && expiresAt is { } deadline && DateTimeOffset.UtcNow >= deadline)
+            return AgentResult.Fail($"Срок тестового сервера истёк {deadline.ToLocalTime():dd.MM.yyyy HH:mm}. Продлите его в панели перед запуском или установкой.") with { OperationId = operationId };
         return AgentResult.Success with { OperationId = operationId };
     }
 
@@ -415,7 +453,7 @@ public sealed class ManagedServer : IAsyncDisposable
             throw new AgentException("EULA не принята.");
         if (Config.IsTestInstance)
         {
-            if (!TryDirectorySizeMb(Dir, out var sizeMb))
+            if (!TryDirectorySizeMb(Dir, out var sizeMb, TestDirectoryEntryLimit))
                 throw new AgentException("Не удалось проверить размер тестового каталога; запуск запрещён до успешной проверки диска.");
             if (sizeMb >= TestDirectoryLimitMb)
                 throw new AgentException($"Тестовый каталог занимает {sizeMb} МБ и достиг лимита {TestDirectoryLimitMb} МБ. Удалите старые данные или пересоздайте тестовый сервер.");
@@ -426,33 +464,27 @@ public sealed class ManagedServer : IAsyncDisposable
         }
         WriteProperties();
         WriteEula();
-        var java = _installer.JavaExecutable(Marker.JavaMajorVersion);
-        if (java.Length == 0)
-            java = await _installer.EnsureJavaAsync(Marker.JavaMajorVersion, Note, ct);
+        var java = await _installer.EnsureJavaAsync(Marker.JavaMajorVersion, Note, ct);
+        var leaseAfterJava = TestLeaseResult(null);
+        if (!leaseAfterJava.Ok)
+            throw new AgentException(leaseAfterJava.Error!);
 
-        var testCgroup = Config.IsTestInstance ? LinuxTestCgroup.Create(Id, Config.MemoryMb) : null;
-        var psi = new ProcessStartInfo(java)
-        {
-            WorkingDirectory = Dir,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-        foreach (var arg in JvmArguments())
-            psi.ArgumentList.Add(arg);
+        var testCgroup = Config.IsTestInstance ? LinuxTestCgroup.Create(Id, Config.MemoryMb,
+            warning => Note(warning)) : null;
+        var javaArguments = JvmArguments().ToArray();
+        var psi = CreateProcessStartInfo(java, javaArguments, Config.IsTestInstance, Dir);
 
         lock (_players)
             _players.Clear();
         _stopRequested = false;
         SetState(ManagedServerState.Starting, "Запуск");
-        Note($"Запуск: {Path.GetFileName(java)} {string.Join(' ', psi.ArgumentList)}");
+        Note(StartSummary(java, Config.MemoryMb, javaArguments.Length, Config.IsTestInstance));
         var process = new Process { StartInfo = psi };
         try
         {
+            var leaseBeforeLaunch = TestLeaseResult(null);
+            if (!leaseBeforeLaunch.Ok)
+                throw new AgentException(leaseBeforeLaunch.Error!);
             if (!process.Start())
                 throw new AgentException("Не удалось запустить Java.");
         }
@@ -468,7 +500,14 @@ public sealed class ManagedServer : IAsyncDisposable
         _lastCpuAt = default;
         try
         {
-            testCgroup?.Attach(process.Id);
+            testCgroup?.AttachBeforeExec(process.Id, () =>
+            {
+                var leaseBeforeExec = TestLeaseResult(null);
+                if (!leaseBeforeExec.Ok)
+                    throw new AgentException(leaseBeforeExec.Error!);
+                if (!Config.EulaAccepted)
+                    throw new AgentException("EULA не принята.");
+            });
         }
         catch
         {
@@ -508,6 +547,36 @@ public sealed class ManagedServer : IAsyncDisposable
         }
         yield return "nogui";
     }
+
+    internal static ProcessStartInfo CreateProcessStartInfo(
+        string javaPath, IReadOnlyList<string> javaArguments, bool isTestInstance, string workingDirectory)
+    {
+        var startInfo = new ProcessStartInfo(isTestInstance ? "/bin/sh" : javaPath)
+        {
+            WorkingDirectory = workingDirectory,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        if (isTestInstance)
+        {
+            startInfo.ArgumentList.Add("-c");
+            startInfo.ArgumentList.Add("kill -STOP \"$$\"; exec \"$@\"");
+            startInfo.ArgumentList.Add("lumora-test-launch");
+            startInfo.ArgumentList.Add(javaPath);
+        }
+        foreach (var argument in javaArguments)
+            startInfo.ArgumentList.Add(argument);
+        return startInfo;
+    }
+
+    internal static string StartSummary(string javaPath, int memoryMb, int argumentCount, bool isTestInstance) =>
+        $"Запуск Java ({Path.GetFileName(javaPath)}): heap до {Math.Max(512, memoryMb)} МБ; JVM-аргументов: {argumentCount}; "
+        + (isTestInstance ? "тестовый профиль с ограничениями ресурсов." : "производственный профиль.");
 
     private async Task StopCoreAsync(CancellationToken ct)
     {
@@ -695,12 +764,36 @@ public sealed class ManagedServer : IAsyncDisposable
             return new ServerFileContentDto(false, "Файл не найден.", path, null, true);
         if (!PathGuard.IsReadable(full))
             return new ServerFileContentDto(false, "Этот тип файлов нельзя открыть в браузере.", path, null, true);
-        var info = new FileInfo(full);
-        if (info.Length > PathGuard.MaxReadBytes)
-            return new ServerFileContentDto(false, "Файл больше 1 МБ.", path, null, true);
         using var stream = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        return new ServerFileContentDto(true, null, Normalize(path), reader.ReadToEnd(), !PathGuard.IsEditable(full));
+        if (stream.Length > PathGuard.MaxReadBytes
+            || !TryReadBoundedText(stream, checked((int)PathGuard.MaxReadBytes), out var content))
+            return new ServerFileContentDto(false, "Файл больше 1 МБ.", path, null, true);
+        return new ServerFileContentDto(true, null, Normalize(path), content, !PathGuard.IsEditable(full));
+    }
+
+    internal static bool TryReadBoundedText(Stream stream, int maxBytes, out string content)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
+        var buffer = new byte[checked(maxBytes + 1)];
+        var length = 0;
+        while (length < buffer.Length)
+        {
+            var read = stream.Read(buffer, length, buffer.Length - length);
+            if (read == 0)
+                break;
+            length += read;
+        }
+
+        if (length > maxBytes)
+        {
+            content = string.Empty;
+            return false;
+        }
+
+        using var bounded = new MemoryStream(buffer, 0, length, writable: false);
+        using var reader = new StreamReader(bounded, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        content = reader.ReadToEnd();
+        return true;
     }
 
     public AgentResult WriteFile(string path, string content)
@@ -714,11 +807,24 @@ public sealed class ManagedServer : IAsyncDisposable
             return AgentResult.Fail("Файл больше 512 КБ.");
         if (!Directory.Exists(Path.GetDirectoryName(full)))
             return AgentResult.Fail("Папка не существует.");
-        var tmp = full + ".lumora-tmp";
-        File.WriteAllText(tmp, content, new UTF8Encoding(false));
-        File.Move(tmp, full, overwrite: true);
-        Note($"Файл {Normalize(path)} изменён на сайте.");
-        return AgentResult.Success;
+        var tmp = full + ".lumora-tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            var bytes = new UTF8Encoding(false).GetBytes(content);
+            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, full, overwrite: true);
+            Note($"Файл {Normalize(path)} изменён на сайте.");
+            return AgentResult.Success;
+        }
+        finally
+        {
+            if (File.Exists(tmp))
+                File.Delete(tmp);
+        }
     }
 
     private static string Normalize(string? path) => (path ?? "").Replace('\\', '/').Trim('/');
@@ -880,19 +986,35 @@ public sealed class ManagedServer : IAsyncDisposable
         _life.Dispose();
     }
 
-    private static bool TryDirectorySizeMb(string dir, out long sizeMb)
+    internal static bool TryDirectorySizeMb(string dir, out long sizeMb, int? maxEntries = null)
     {
         try
         {
+            if (PathGuard.Resolve(dir, "") is null)
+            {
+                sizeMb = 0;
+                return false;
+            }
+            if (maxEntries is < 1)
+                throw new ArgumentOutOfRangeException(nameof(maxEntries));
             long bytes = 0;
+            var entries = 0;
             var options = new EnumerationOptions
             {
                 RecurseSubdirectories = true,
                 AttributesToSkip = FileAttributes.ReparsePoint,
                 IgnoreInaccessible = false,
             };
-            foreach (var file in new DirectoryInfo(dir).EnumerateFiles("*", options))
-                bytes = checked(bytes + file.Length);
+            foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos("*", options))
+            {
+                if (maxEntries is { } limit && ++entries > limit)
+                {
+                    sizeMb = 0;
+                    return false;
+                }
+                if (entry is FileInfo file)
+                    bytes = checked(bytes + file.Length);
+            }
             sizeMb = bytes / (1024 * 1024);
             return true;
         }
@@ -907,6 +1029,11 @@ public sealed class ManagedServer : IAsyncDisposable
     {
         try
         {
+            if (PathGuard.Resolve(dir, "") is null)
+            {
+                freeMb = 0;
+                return false;
+            }
             var fullPath = Path.GetFullPath(dir);
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             var separator = Path.DirectorySeparatorChar;
@@ -935,7 +1062,7 @@ public sealed class ManagedServer : IAsyncDisposable
 
     private void EnsureTestDiskCapacity()
     {
-        if (!TryDirectorySizeMb(Dir, out var sizeMb) || !TryAvailableDiskMb(Dir, out var freeMb))
+        if (!TryDirectorySizeMb(Dir, out var sizeMb, TestDirectoryEntryLimit) || !TryAvailableDiskMb(Dir, out var freeMb))
             throw new AgentException("Не удалось проверить место на диске тестового сервера; установка запрещена.");
         var remainingInstanceBudget = Math.Max(0, TestDirectoryLimitMb - sizeMb);
         var requiredFreeMb = remainingInstanceBudget + TestServerLimits.MinimumFreeDiskMb;

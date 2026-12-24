@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Lumora.Shared;
 
 namespace Lumora.Agent;
 
@@ -29,6 +30,7 @@ public sealed class AgentConfig
             ?? throw new InvalidOperationException($"Файл {path} пуст.");
         if (string.IsNullOrWhiteSpace(config.Url) || string.IsNullOrWhiteSpace(config.Key))
             throw new InvalidOperationException($"В {path} нет адреса сайта или ключа агента.");
+        config.Url = CredentialEndpoint.Parse(config.Url).AbsoluteUri.TrimEnd('/');
         if (string.IsNullOrWhiteSpace(config.DataPath))
             config.DataPath = DefaultDataPath;
         return config;
@@ -36,12 +38,7 @@ public sealed class AgentConfig
 
     public void Save(string path)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(this, Json));
-        if (!OperatingSystem.IsWindows())
-            File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        File.Move(tmp, path, overwrite: true);
+        PrivateStateFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(this, Json));
     }
 }
 
