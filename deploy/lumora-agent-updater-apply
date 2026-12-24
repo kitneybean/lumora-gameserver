@@ -188,7 +188,8 @@ with tarfile.open(archive_path, mode="r|gz") as package:
         entry_count += 1
         if entry_count > max_entry_count:
             fail("release archive contains too many entries")
-        if member.name == "./" and member.isdir():
+        # Python's tarfile normalizes the root directory entry "./" to ".".
+        if member.name in {".", "./"} and member.isdir():
             continue
         if member.name not in expected or not member.isfile() or member.name in seen:
             fail("release archive contains an unexpected, linked, or duplicate entry")
