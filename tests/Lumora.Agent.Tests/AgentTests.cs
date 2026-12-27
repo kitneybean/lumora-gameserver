@@ -224,6 +224,43 @@ public sealed class ManagedServerTests : IDisposable
     }
 
     [Fact]
+    public async Task Delete_world_removes_only_the_configured_world_and_keeps_backups()
+    {
+        var id = Guid.NewGuid();
+        var server = Create(Config(id));
+        var world = Path.Combine(server.Dir, "custom-world");
+        Directory.CreateDirectory(world);
+        await File.WriteAllTextAsync(Path.Combine(world, "level.dat"), "world");
+        Directory.CreateDirectory(_paths.BackupDir(id));
+        await File.WriteAllTextAsync(Path.Combine(_paths.BackupDir(id), "backup.tar.gz"), "backup");
+        await File.WriteAllTextAsync(Path.Combine(server.Dir, "server.properties"), "level-name=custom-world\n");
+
+        var result = server.DeleteWorld();
+
+        Assert.True(result.Ok);
+        Assert.False(Directory.Exists(world));
+        Assert.True(File.Exists(Path.Combine(_paths.BackupDir(id), "backup.tar.gz")));
+        await server.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Delete_world_rejects_paths_outside_the_server_directory()
+    {
+        var id = Guid.NewGuid();
+        var server = Create(Config(id));
+        var outside = Path.Combine(_data, "keep-me");
+        Directory.CreateDirectory(outside);
+        await File.WriteAllTextAsync(Path.Combine(outside, "level.dat"), "world");
+        await File.WriteAllTextAsync(Path.Combine(server.Dir, "server.properties"), "level-name=../keep-me\n");
+
+        var result = server.DeleteWorld();
+
+        Assert.False(result.Ok);
+        Assert.True(File.Exists(Path.Combine(outside, "level.dat")));
+        await server.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Start_needs_an_install_and_files_stay_inside()
     {
         var id = Guid.NewGuid();
@@ -381,3 +418,51 @@ public sealed class ServerDiskScanTests : IDisposable
 
     public void Dispose() => Directory.Delete(_root, recursive: true);
 }
+
+public sealed class AgentDataCleanupTests : IDisposable
+{
+    private readonly string _root = Directory.CreateTempSubdirectory("lumora-cleanup").FullName;
+
+    [Fact]
+    public async Task Server_cleanup_deletes_only_its_server_and_backup_directories()
+    {
+        var paths = new AgentPaths(_root);
+        var id = Guid.NewGuid();
+        var otherId = Guid.NewGuid();
+        Directory.CreateDirectory(paths.ServerDir(id));
+        Directory.CreateDirectory(paths.BackupDir(id));
+        Directory.CreateDirectory(paths.ServerDir(otherId));
+        await File.WriteAllTextAsync(Path.Combine(paths.ServerDir(id), "level.dat"), "world");
+        await File.WriteAllTextAsync(Path.Combine(paths.BackupDir(id), "backup.tar.gz"), "backup");
+
+        AgentDataCleanup.DeleteServerData(paths, id);
+
+        Assert.False(Directory.Exists(paths.ServerDir(id)));
+        Assert.False(Directory.Exists(paths.BackupDir(id)));
+        Assert.True(Directory.Exists(paths.ServerDir(otherId)));
+    }
+
+    [Fact]
+    public void Orphan_inventory_excludes_assigned_servers_and_delete_refuses_a_new_assignment()
+    {
+        var paths = new AgentPaths(_root);
+        var orphanId = Guid.NewGuid();
+        var activeId = Guid.NewGuid();
+        Directory.CreateDirectory(paths.ServerDir(orphanId));
+        Directory.CreateDirectory(paths.BackupDir(orphanId));
+        Directory.CreateDirectory(paths.ServerDir(activeId));
+
+        var listed = AgentDataCleanup.ListOrphanedServerData(paths, [activeId]);
+
+        var orphan = Assert.Single(listed);
+        Assert.Equal(orphanId, orphan.ServerId);
+        Assert.Throws<InvalidOperationException>(() => AgentDataCleanup.DeleteOrphanedServerData(paths, activeId, [activeId]));
+        AgentDataCleanup.DeleteOrphanedServerData(paths, orphanId, [activeId]);
+        Assert.False(Directory.Exists(paths.ServerDir(orphanId)));
+        Assert.False(Directory.Exists(paths.BackupDir(orphanId)));
+        Assert.True(Directory.Exists(paths.ServerDir(activeId)));
+    }
+
+    public void Dispose() => Directory.Delete(_root, recursive: true);
+}
+

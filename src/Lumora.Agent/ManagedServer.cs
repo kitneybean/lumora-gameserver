@@ -844,6 +844,38 @@ public sealed class ManagedServer : IAsyncDisposable
 
     public AgentResult CreateBackup(string reason = "вручную") => Run("Бэкап", ct => BackupCoreAsync(reason, ct));
 
+    /// <summary>Deletes only this server's configured world while the server is stopped.</summary>
+    public AgentResult DeleteWorld()
+    {
+        if (!_op.Wait(0))
+            return AgentResult.Fail("Сервер занят другой операцией, подождите.");
+        try
+        {
+            if (IsRunning)
+                return AgentResult.Fail("Сначала штатно остановите сервер, чтобы сохранить мир.");
+
+            var configuredName = ServerPropertiesFile.Load(Path.Combine(Dir, "server.properties")).Get("level-name");
+            var worldName = string.IsNullOrWhiteSpace(configuredName) ? "world" : configuredName.Trim();
+            var worldPath = PathGuard.Resolve(Dir, worldName);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (worldPath is null || string.Equals(worldPath, Path.GetFullPath(Dir), comparison))
+                return AgentResult.Fail("Путь мира небезопасен; файлы не удалены.");
+            if (!Directory.Exists(worldPath))
+                return AgentResult.Fail("Каталог мира не найден; файлы не удалены.");
+
+            Directory.Delete(worldPath, recursive: true);
+            return AgentResult.Success;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return AgentResult.Fail($"Не удалось удалить каталог мира: {e.Message}");
+        }
+        finally
+        {
+            _op.Release();
+        }
+    }
+
     private string WorldName => ServerPropertiesFile.Load(Path.Combine(Dir, "server.properties")).Get("level-name") is { Length: > 0 } n
         && PathGuard.Resolve(Dir, n) is not null ? n : "world";
 
@@ -1107,3 +1139,4 @@ public sealed class ManagedServer : IAsyncDisposable
         StopForDiskLimit(sizeMb);
     }
 }
+

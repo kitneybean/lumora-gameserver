@@ -16,6 +16,8 @@ public sealed class AgentWorker(AgentConfig config, AgentPaths paths, ILoggerFac
     private readonly ILogger _log = loggers.CreateLogger("Lumora.Agent");
     private readonly ConcurrentDictionary<Guid, ManagedServer> _servers = new();
     private readonly ConcurrentDictionary<Guid, byte> _dirty = new();
+    private readonly object _dataGate = new();
+    private readonly HashSet<Guid> _removing = [];
     private SiteClient _site = null!;
     private Installer _installer = null!;
     private HubConnection _hub = null!;
@@ -96,41 +98,86 @@ public sealed class AgentWorker(AgentConfig config, AgentPaths paths, ILoggerFac
 
     private AgentResult Apply(ManagedServerConfigDto c)
     {
-        if (_servers.TryGetValue(c.ServerId, out var existing))
-            existing.ApplyConfig(c);
-        else
+        lock (_dataGate)
         {
-            var server = new ManagedServer(c, paths, _installer, _log, () => _dirty[c.ServerId] = 1);
-            _servers[c.ServerId] = server;
-            _log.LogInformation("Server {Name} ({Id}) assigned to this agent", c.Name, c.ServerId);
+            if (_removing.Contains(c.ServerId))
+                return AgentResult.Fail("Каталог сервера сейчас очищается; повторите назначение через несколько секунд.");
+            if (_servers.TryGetValue(c.ServerId, out var existing))
+                existing.ApplyConfig(c);
+            else
+            {
+                var server = new ManagedServer(c, paths, _installer, _log, () => _dirty[c.ServerId] = 1);
+                _servers[c.ServerId] = server;
+                _log.LogInformation("Server {Name} ({Id}) assigned to this agent", c.Name, c.ServerId);
+            }
+            _dirty[c.ServerId] = 1;
         }
-        _dirty[c.ServerId] = 1;
         return AgentResult.Success;
     }
 
     private async Task<AgentResult> RemoveAsync(Guid id, bool deleteFiles)
     {
-        if (!_servers.TryRemove(id, out var server))
+        ManagedServer? server;
+        lock (_dataGate)
         {
+            if (!_removing.Add(id))
+                return AgentResult.Fail("Каталог сервера уже обрабатывается другой операцией.");
+            _servers.TryRemove(id, out server);
+        }
+        try
+        {
+            if (server is not null)
+            {
+                _log.LogInformation("Server {Id} is no longer assigned to this agent", id);
+                await server.DisposeAsync();
+            }
             if (deleteFiles)
                 DeleteServerData(id);
             return AgentResult.Success;
         }
-        _log.LogInformation("Server {Id} is no longer assigned to this agent", id);
-        await server.DisposeAsync();
-        if (deleteFiles)
-            DeleteServerData(id);
-        return AgentResult.Success;
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            return AgentResult.Fail($"Не удалось безопасно очистить каталог сервера: {e.Message}");
+        }
+        finally
+        {
+            lock (_dataGate)
+                _removing.Remove(id);
+        }
     }
 
     private void DeleteServerData(Guid id)
+        => AgentDataCleanup.DeleteServerData(paths, id);
+
+    private Guid[] SnapshotAssignedServerIds()
     {
-        var serverDir = paths.ServerDir(id);
-        if (Directory.Exists(serverDir))
-            Directory.Delete(serverDir, true);
-        var backupDir = paths.BackupDir(id);
-        if (Directory.Exists(backupDir))
-            Directory.Delete(backupDir, true);
+        lock (_dataGate)
+            return _servers.Keys.Concat(_removing).Distinct().ToArray();
+    }
+
+    private AgentResult DeleteOrphanedServerData(Guid id)
+    {
+        Guid[] assigned;
+        lock (_dataGate)
+        {
+            assigned = _servers.Keys.ToArray();
+            if (assigned.Contains(id) || !_removing.Add(id))
+                return AgentResult.Fail("Каталог уже назначен серверу или обрабатывается; файлы не удалены.");
+        }
+        try
+        {
+            AgentDataCleanup.DeleteOrphanedServerData(paths, id, assigned);
+            return AgentResult.Success;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            return AgentResult.Fail(e.Message);
+        }
+        finally
+        {
+            lock (_dataGate)
+                _removing.Remove(id);
+        }
     }
 
     private void RegisterHandlers()
@@ -146,6 +193,10 @@ public sealed class AgentWorker(AgentConfig config, AgentPaths paths, ILoggerFac
         _hub.On<string, Task<AgentResult>>(AgentMethods.UpdateAgent, RequestUpdateAsync);
         _hub.On<AgentUpdateRequest, Task<AgentResult>>(AgentMethods.UpdateWindowsAgent, RequestWindowsUpdateAsync);
         _hub.On<Guid, bool, AgentResult>(AgentMethods.RemoveServer, (id, delete) => RemoveAsync(id, delete));
+        _hub.On<Guid, AgentResult>(AgentMethods.DeleteWorld, id => With(id, s => s.DeleteWorld()));
+        _hub.On<IReadOnlyList<OrphanedServerDataDto>>(AgentMethods.ListOrphanedServerData,
+            () => AgentDataCleanup.ListOrphanedServerData(paths, SnapshotAssignedServerIds()));
+        _hub.On<Guid, AgentResult>(AgentMethods.DeleteOrphanedServerData, DeleteOrphanedServerData);
         _hub.On<Guid, AgentResult>(AgentMethods.Install, id => With(id, s => s.Install()));
         _hub.On<Guid, AgentResult>(AgentMethods.Start, id => With(id, s => s.Start()));
         _hub.On<Guid, AgentResult>(AgentMethods.Stop, id => With(id, s => s.Stop()));
@@ -391,3 +442,4 @@ public static class MachineInfo
         return (cpu, used);
     }
 }
+
